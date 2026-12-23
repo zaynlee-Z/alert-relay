@@ -54,6 +54,27 @@ func TestLoadDefaultsAndRedaction(t *testing.T) {
 	if strings.Contains(string(b), "top-secret") {
 		t.Fatal("secret leaked")
 	}
+	if r.Render.Locale != "zh" || r.Render.Theme != "clean" || r.Render.Align != "smart" || r.Render.Logo != "auto" {
+		t.Fatalf("render defaults not applied: %+v", r.Render)
+	}
+}
+
+func TestRenderConfigYAMLAndValidation(t *testing.T) {
+	os.Setenv("MASTER_KEY", strings.Repeat("a", 64))
+	os.Setenv("SRC_TOKEN", "x")
+	defer os.Clearenv()
+	y := validYAML("MASTER_KEY") + "render:\n  locale: EN\n  theme: slate\n  align: LEFT\n  logo: OFF\n"
+	r, err := LoadYAML([]byte(y))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Render.Locale != "en" || r.Render.Theme != "slate" || r.Render.Align != "left" || r.Render.Logo != "off" {
+		t.Fatalf("render yaml=%+v", r.Render)
+	}
+	bad := validYAML("MASTER_KEY") + "render:\n  theme: neon\n"
+	if _, err := LoadYAML([]byte(bad)); err == nil || !strings.Contains(err.Error(), "render.theme") {
+		t.Fatalf("invalid render config accepted: %v", err)
+	}
 }
 
 func TestValidationFailures(t *testing.T) {
@@ -71,6 +92,22 @@ func TestValidationFailures(t *testing.T) {
 	tg := strings.Replace(validYAML("MASTER_KEY"), "type: webhook", "type: telegram\n    api_base: http://telegram.example", 1)
 	if _, err := LoadYAML([]byte(tg)); err == nil {
 		t.Fatal("insecure telegram api_base accepted")
+	}
+}
+
+func TestSMTPYAMLPortMayBeOmittedButInvalidValuesFail(t *testing.T) {
+	os.Setenv("MASTER_KEY", strings.Repeat("a", 64))
+	os.Setenv("SRC_TOKEN", "x")
+	defer os.Clearenv()
+	y := strings.Replace(validYAML("MASTER_KEY"), "type: webhook", "type: smtp\n    host: smtp.example.test\n    allow_insecure_plaintext: true", 1)
+	if _, err := LoadYAML([]byte(y)); err != nil {
+		t.Fatalf("omitted SMTP port rejected: %v", err)
+	}
+	for _, port := range []string{"-1", "70000"} {
+		bad := strings.Replace(y, "allow_insecure_plaintext: true", "port: "+port+"\n    allow_insecure_plaintext: true", 1)
+		if _, err := LoadYAML([]byte(bad)); err == nil {
+			t.Fatalf("invalid SMTP port %s accepted", port)
+		}
 	}
 }
 
@@ -97,23 +134,33 @@ func TestSecretFileAndReloadRollback(t *testing.T) {
 }
 
 func TestLoadFromEnvSMTPOnly(t *testing.T) {
+	previousInContainer := inContainer
+	inContainer = func() bool { return true }
+	t.Cleanup(func() { inContainer = previousInContainer })
 	key, err := arc.Keygen()
 	if err != nil {
 		t.Fatal(err)
 	}
 	envOnly(t, map[string]string{
-		"ALERT_RELAY_MASTER_KEY": key,
-		"SOURCE_API_TOKEN":       "api-token",
-		"SMTP_HOST":              "smtp.example.test",
-		"SMTP_USERNAME":          "relay@example.test",
-		"SMTP_PASSWORD":          "outbound-password",
-		"SMTP_FROM":              "relay@example.test",
-		"SMTP_TO":                "ops@example.test",
-		"SMTP_IN_PASSWORD":       "inbound-password",
+		"ALERT_RELAY_MASTER_KEY":   key,
+		"SOURCE_API_TOKEN":         "api-token",
+		"SMTP_HOST":                "smtp.example.test",
+		"SMTP_USERNAME":            "relay@example.test",
+		"SMTP_PASSWORD":            "outbound-password",
+		"SMTP_FROM":                "relay@example.test",
+		"SMTP_TO":                  "ops@example.test",
+		"SMTP_IN_PASSWORD":         "inbound-password",
+		"ALERT_RELAY_LOCALE":       "en",
+		"ALERT_RELAY_THEME":        "minimal",
+		"ALERT_RELAY_RENDER_ALIGN": "center",
+		"ALERT_RELAY_RENDER_LOGO":  "off",
 	})
 	cfg, err := LoadFromEnv()
 	if err != nil {
 		t.Fatal(err)
+	}
+	if cfg.Render.Locale != "en" || cfg.Render.Theme != "minimal" || cfg.Render.Align != "center" || cfg.Render.Logo != "off" {
+		t.Fatalf("render env overrides=%+v", cfg.Render)
 	}
 	if !cfg.Server.SMTP.Enabled || cfg.Server.SMTP.Listen != "0.0.0.0:2525" {
 		t.Fatalf("unexpected SMTP ingress config: %+v", cfg.Server.SMTP)
@@ -126,6 +173,108 @@ func TestLoadFromEnvSMTPOnly(t *testing.T) {
 	}
 	if cfg.Channels["smtp"].From != "relay@example.test" || len(cfg.Channels["smtp"].To) != 1 {
 		t.Fatalf("SMTP addresses were not resolved: %+v", cfg.Channels["smtp"])
+	}
+}
+
+func TestLoadFromEnvSecretFiles(t *testing.T) {
+	d := t.TempDir()
+	files := map[string]string{
+		"smtp-in":   "inbound-file-password\n",
+		"smtp-user": "relay-file@example.test\n",
+		"smtp-pass": "outbound-file-password\n",
+		"bark-url":  "https://bark.example.test/file-device\n",
+	}
+	paths := make(map[string]string, len(files))
+	for name, value := range files {
+		path := filepath.Join(d, name)
+		if err := os.WriteFile(path, []byte(value), 0600); err != nil {
+			t.Fatal(err)
+		}
+		paths[name] = path
+	}
+	key, err := arc.Keygen()
+	if err != nil {
+		t.Fatal(err)
+	}
+	envOnly(t, map[string]string{
+		"ALERT_RELAY_MASTER_KEY": key,
+		"SMTP_IN_PASSWORD_FILE":  paths["smtp-in"],
+		"SMTP_HOST":              "smtp.example.test",
+		"SMTP_USERNAME_FILE":     paths["smtp-user"],
+		"SMTP_PASSWORD_FILE":     paths["smtp-pass"],
+		"BARK_URL_FILE":          paths["bark-url"],
+	})
+	cfg, err := LoadFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Server.SMTP.Enabled || cfg.Sources[0].SMTPPasswordFile != paths["smtp-in"] || cfg.Sources[0].SMTPPassword != "inbound-file-password" {
+		t.Fatalf("SMTP ingress file secret was not configured: %+v", cfg.Sources[0])
+	}
+	smtp := cfg.Channels["smtp"]
+	if smtp.UsernameFile != paths["smtp-user"] || smtp.PasswordFile != paths["smtp-pass"] || smtp.Username != "relay-file@example.test" || smtp.Password != "outbound-file-password" {
+		t.Fatalf("SMTP outbound file secrets were not resolved: %+v", smtp)
+	}
+	bark := cfg.Channels["bark"]
+	if bark.URL != "" || bark.URLEnv != "BARK_URL" || bark.URLFile != paths["bark-url"] || bark.ResolvedURL != "https://bark.example.test/file-device" {
+		t.Fatalf("Bark URL file was not configured: %+v", bark)
+	}
+}
+
+func TestLoadFromEnvRejectsPreviousActiveKeyID(t *testing.T) {
+	key, err := arc.Keygen()
+	if err != nil {
+		t.Fatal(err)
+	}
+	envOnly(t, map[string]string{
+		"ALERT_RELAY_MASTER_KEY":    key,
+		"ALERT_RELAY_ACTIVE_KEY_ID": "k1",
+		"ALERT_RELAY_PREV_KEY_ID":   "k1",
+		"SOURCE_API_TOKEN":          "token",
+		"WEBHOOK_URL":               "https://hook.example.test/notify",
+	})
+	if _, err := LoadFromEnv(); err == nil || !strings.Contains(err.Error(), "PREV_KEY_ID") {
+		t.Fatalf("expected active/previous key ID rejection, got %v", err)
+	}
+}
+
+func TestLoadFromEnvBareMetalListenDefaultsAndWildcardGuard(t *testing.T) {
+	previousInContainer := inContainer
+	inContainer = func() bool { return false }
+	t.Cleanup(func() { inContainer = previousInContainer })
+	key, err := arc.Keygen()
+	if err != nil {
+		t.Fatal(err)
+	}
+	envOnly(t, map[string]string{
+		"ALERT_RELAY_MASTER_KEY": key,
+		"SOURCE_API_TOKEN":       "token",
+		"WEBHOOK_URL":            "https://hook.example.test/notify",
+	})
+	cfg, err := LoadFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Server.HTTPListen != "127.0.0.1:8080" || cfg.Server.SMTP.Listen != "127.0.0.1:2525" || cfg.Server.AllowInsecureWildcard {
+		t.Fatalf("unexpected bare-metal defaults: %+v", cfg.Server)
+	}
+	if err := os.Setenv("ALERT_RELAY_HTTP_LISTEN", "0.0.0.0:8080"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadFromEnv(); err == nil || !strings.Contains(err.Error(), "wildcard") {
+		t.Fatalf("expected HTTP wildcard guard, got %v", err)
+	}
+	if err := os.Unsetenv("ALERT_RELAY_HTTP_LISTEN"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Setenv("SMTP_IN_PASSWORD", "inbound"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Setenv("ALERT_RELAY_SMTP_LISTEN", "0.0.0.0:2525"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadFromEnv(); err == nil || !strings.Contains(err.Error(), "wildcard") {
+		t.Fatalf("expected SMTP wildcard guard, got %v", err)
 	}
 }
 

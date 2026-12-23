@@ -69,14 +69,33 @@ func NewEventID() string {
 
 // Payload is the normalized notification body.
 type Payload struct {
-	Title     string            `json:"title" yaml:"title"`
-	Body      string            `json:"body" yaml:"body"`
-	Severity  Severity          `json:"severity" yaml:"severity"`
-	Source    string            `json:"source" yaml:"source"`
-	Host      string            `json:"host" yaml:"host"`
-	Tags      []string          `json:"tags,omitempty" yaml:"tags,omitempty"`
-	Timestamp time.Time         `json:"timestamp" yaml:"timestamp"`
-	Meta      map[string]string `json:"meta,omitempty" yaml:"meta,omitempty"`
+	Title          string            `json:"title" yaml:"title"`
+	Body           string            `json:"body" yaml:"body"`
+	Severity       Severity          `json:"severity" yaml:"severity"`
+	Source         string            `json:"source" yaml:"source"`
+	Host           string            `json:"host" yaml:"host"`
+	Tags           []string          `json:"tags,omitempty" yaml:"tags,omitempty"`
+	Timestamp      time.Time         `json:"timestamp" yaml:"timestamp"`
+	Meta           map[string]string `json:"meta,omitempty" yaml:"meta,omitempty"`
+	HTML           string            `json:"html,omitempty" yaml:"html,omitempty"`
+	Fields         []Field           `json:"fields,omitempty" yaml:"fields,omitempty"`
+	ActionURL      string            `json:"action_url,omitempty" yaml:"action_url,omitempty"`
+	ActionLabel    string            `json:"action_label,omitempty" yaml:"action_label,omitempty"`
+	LogoURL        string            `json:"logo_url,omitempty" yaml:"logo_url,omitempty"`
+	ExtractedLinks []ActionLink      `json:"extracted_links,omitempty" yaml:"extracted_links,omitempty"`
+}
+
+// ActionLink is a safe, user-facing action extracted from a notification.
+type ActionLink struct {
+	Label string `json:"label" yaml:"label"`
+	URL   string `json:"url" yaml:"url"`
+}
+
+// Field is a structured fact displayed by the channel renderers.
+type Field struct {
+	Label     string `json:"label" yaml:"label"`
+	Value     string `json:"value" yaml:"value"`
+	Monospace bool   `json:"monospace,omitempty" yaml:"monospace,omitempty"`
 }
 
 // Event is a persisted normalized notification.
@@ -90,6 +109,7 @@ type Event struct {
 	PayloadBytes []byte    `json:"payload_bytes,omitempty"`
 	ReceivedAt   time.Time `json:"received_at"`
 	ExpiresAt    time.Time `json:"expires_at"`
+	RepeatCount  int       `json:"repeat_count,omitempty"`
 }
 
 // DeliveryState is the queue state of a channel delivery.

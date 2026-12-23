@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/base64"
 	"fmt"
 	"github.com/emersion/go-sasl"
 	smtp "github.com/emersion/go-smtp"
 	"github.com/zaynlee-Z/alert-relay/internal/config"
 	"github.com/zaynlee-Z/alert-relay/internal/model"
 	"github.com/zaynlee-Z/alert-relay/internal/policy"
+	"github.com/zaynlee-Z/alert-relay/internal/render"
 	"mime"
 	"net"
 	"net/mail"
@@ -19,9 +21,10 @@ import (
 )
 
 type SMTPSender struct {
-	Name   string
-	Config config.ChannelConfig
-	Domain string
+	Name       string
+	Config     config.ChannelConfig
+	Domain     string
+	RenderOpts render.Options
 }
 
 func NewSMTPSender(name string, c config.ChannelConfig) *SMTPSender {
@@ -100,7 +103,8 @@ func (s *SMTPSender) Send(ctx context.Context, e model.Event, d model.Delivery) 
 	if len(tos) == 0 {
 		return DeliveryResult{}, &SendError{Kind: policy.ErrPermanent, Err: fmt.Errorf("no recipients")}
 	}
-	subject := mime.QEncoding.Encode("UTF-8", model.SanitizeHeader(e.Payload.Title))
+	subjectText, plainText, htmlBody := render.RenderEmailWithOptions(e, s.renderOpts())
+	subject := mime.QEncoding.Encode("UTF-8", model.SanitizeHeader(subjectText))
 	cleanPart := func(v string) string {
 		v = model.SanitizeHeader(v)
 		v = strings.Map(func(r rune) rune {
@@ -115,11 +119,31 @@ func (s *SMTPSender) Send(ctx context.Context, e model.Event, d model.Delivery) 
 		return v
 	}
 	mid := fmt.Sprintf("<%s.%s@%s>", cleanPart(e.EventID), cleanPart(s.Name), cleanPart(host))
-	msg := fmt.Sprintf("From: %s\r\nTo: %s\r\nSubject: %s\r\nDate: %s\r\nMessage-ID: %s\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n%s\r\n", from, strings.Join(tos, ", "), subject, time.Now().UTC().Format(time.RFC1123Z), mid, e.Payload.Body)
+	boundary := "alert-relay-" + cleanPart(e.EventID)
+	msg := fmt.Sprintf("From: %s\r\nTo: %s\r\nSubject: %s\r\nDate: %s\r\nMessage-ID: %s\r\nMIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=\"%s\"\r\n\r\n--%s\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n%s\r\n--%s\r\nContent-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n%s\r\n--%s--\r\n", from, strings.Join(tos, ", "), subject, time.Now().UTC().Format(time.RFC1123Z), mid, boundary, boundary, wrapBase64([]byte(plainText)), boundary, wrapBase64([]byte(htmlBody)), boundary)
 	if err = cl.SendMail(from, tos, bytes.NewBufferString(msg)); err != nil {
 		return DeliveryResult{}, classifySMTP(err)
 	}
 	return DeliveryResult{Code: 250}, nil
+}
+
+func (s *SMTPSender) renderOpts() render.Options {
+	if s.RenderOpts == (render.Options{}) {
+		return render.DefaultOptions()
+	}
+	return s.RenderOpts
+}
+
+func wrapBase64(b []byte) string {
+	encoded := base64.StdEncoding.EncodeToString(b)
+	var out strings.Builder
+	for len(encoded) > 76 {
+		out.WriteString(encoded[:76])
+		out.WriteString("\r\n")
+		encoded = encoded[76:]
+	}
+	out.WriteString(encoded)
+	return out.String()
 }
 func sanitizeAddr(v string) string {
 	v = model.SanitizeHeader(strings.TrimSpace(v))

@@ -2,6 +2,8 @@ package store
 
 import (
 	"context"
+	"database/sql"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +12,7 @@ import (
 
 	arc "github.com/zaynlee-Z/alert-relay/internal/crypto"
 	"github.com/zaynlee-Z/alert-relay/internal/model"
+	_ "modernc.org/sqlite"
 )
 
 func TestEncryptedQueueLeasesAndDedup(t *testing.T) {
@@ -155,5 +158,71 @@ func TestClaimExpiredPersistsDeadAndRetryDoesNotInterruptActiveLease(t *testing.
 	}
 	if err := s.RetryDelivery(context.Background(), cl.Delivery.DeliveryID); err != ErrNotFound {
 		t.Fatalf("active lease retry=%v", err)
+	}
+}
+
+func TestRepeatCountTracksObservationAndPendingSuppression(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "repeat.db"), nil, int64(1<<20))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	base := EnqueueInput{Source: "s", Route: "r", Severity: model.SeverityInfo, Fingerprint: []byte("same"), Payload: model.Payload{Body: "x"}, Channels: []string{"c"}}
+	for i := 0; i < 3; i++ {
+		in := base
+		in.EventID = fmt.Sprintf("e-%d", i)
+		if _, err := s.Enqueue(context.Background(), in); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for want := 1; want <= 3; want++ {
+		cl, err := s.ClaimNext(context.Background(), "c", time.Minute)
+		if err != nil || cl == nil {
+			t.Fatalf("claim=%v err=%v", cl, err)
+		}
+		if cl.Event.RepeatCount != want {
+			t.Fatalf("repeat=%d want=%d", cl.Event.RepeatCount, want)
+		}
+		if err := s.CompleteSuccess(context.Background(), cl.Delivery.DeliveryID, cl.Delivery.LeaseToken, 200); err != nil {
+			t.Fatal(err)
+		}
+	}
+	in := base
+	in.EventID = "pending"
+	in.Fingerprint = []byte("pending-fp")
+	in.DedupWindow = time.Hour
+	if _, err := s.Enqueue(context.Background(), in); err != nil {
+		t.Fatal(err)
+	}
+	in.EventID = "suppressed"
+	r, err := s.Enqueue(context.Background(), in)
+	if err != nil || r.Status != "suppressed" {
+		t.Fatalf("suppressed=%+v err=%v", r, err)
+	}
+	cl, err := s.ClaimNext(context.Background(), "c", time.Minute)
+	if err != nil || cl == nil || cl.Event.RepeatCount != 2 {
+		t.Fatalf("pending repeat=%v err=%v", cl, err)
+	}
+}
+
+func TestMigrationAddsRepeatCountToExistingEventsTable(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "old.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec(`CREATE TABLE events(event_id TEXT PRIMARY KEY,source TEXT NOT NULL,route TEXT NOT NULL,severity TEXT NOT NULL,fingerprint BLOB NOT NULL,payload_enc BLOB NOT NULL,payload_bytes INTEGER NOT NULL,received_at INTEGER NOT NULL,expires_at INTEGER NOT NULL)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	var count int
+	if err := s.RawDB().QueryRow(`SELECT COUNT(*) FROM pragma_table_info('events') WHERE name='repeat_count'`).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("repeat_count=%d err=%v", count, err)
 	}
 }

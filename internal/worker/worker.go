@@ -8,6 +8,7 @@ import (
 	"github.com/zaynlee-Z/alert-relay/internal/config"
 	"github.com/zaynlee-Z/alert-relay/internal/model"
 	"github.com/zaynlee-Z/alert-relay/internal/policy"
+	"github.com/zaynlee-Z/alert-relay/internal/render"
 	"github.com/zaynlee-Z/alert-relay/internal/store"
 	"math/rand"
 	"sync"
@@ -38,14 +39,18 @@ func NewPool(cfg *config.RuntimeConfig, st *store.Store) (*Pool, error) {
 }
 func New(cfg *config.RuntimeConfig, st *store.Store) (*Pool, error) { return NewPool(cfg, st) }
 func (p *Pool) configure(cfg *config.RuntimeConfig) error {
+	renderOpts := render.OptionsFromConfig(cfg.Render)
 	for name, c := range cfg.Channels {
 		switch c.Type {
 		case "smtp":
 			p.senders[name] = channel.NewSMTPSender(name, c)
+			p.senders[name].(*channel.SMTPSender).RenderOpts = renderOpts
 		case "telegram":
 			p.senders[name] = channel.NewTelegramSender(name, c)
+			p.senders[name].(*channel.TelegramSender).RenderOpts = renderOpts
 		case "bark":
 			p.senders[name] = channel.NewBarkSender(name, c)
+			p.senders[name].(*channel.BarkSender).RenderOpts = renderOpts
 		case "webhook":
 			p.senders[name] = channel.NewWebhookSender(name, c)
 		default:

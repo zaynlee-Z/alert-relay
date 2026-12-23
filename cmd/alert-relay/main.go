@@ -11,9 +11,11 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
+	_ "time/tzdata"
 
 	"github.com/zaynlee-Z/alert-relay/internal/admin"
 	"github.com/zaynlee-Z/alert-relay/internal/config"
@@ -23,6 +25,7 @@ import (
 	"github.com/zaynlee-Z/alert-relay/internal/policy"
 	"github.com/zaynlee-Z/alert-relay/internal/store"
 	"github.com/zaynlee-Z/alert-relay/internal/worker"
+	"gopkg.in/yaml.v3"
 )
 
 var version = "dev"
@@ -66,10 +69,26 @@ func usage() {
 
 func healthcheck(args []string) error {
 	f := flag.NewFlagSet("healthcheck", flag.ContinueOnError)
-	u := f.String("url", "http://127.0.0.1:8080/healthz", "health endpoint URL")
+	u := f.String("url", "", "health endpoint URL")
+	configPath := f.String("config", "", "optional configuration path")
 	t := f.Duration("timeout", 3*time.Second, "request timeout")
 	if err := f.Parse(args); err != nil {
 		return err
+	}
+	urlProvided := false
+	f.Visit(func(flag *flag.Flag) {
+		if flag.Name == "url" {
+			urlProvided = true
+		}
+	})
+	autoURL := !urlProvided
+	tlsEnabled := false
+	if autoURL {
+		var err error
+		*u, tlsEnabled, err = defaultHealthcheckURL(*configPath)
+		if err != nil {
+			return err
+		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), *t)
 	defer cancel()
@@ -77,7 +96,11 @@ func healthcheck(args []string) error {
 	if err != nil {
 		return err
 	}
-	resp, err := (&http.Client{Timeout: *t, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}).Do(req)
+	client := &http.Client{Timeout: *t, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	if autoURL && tlsEnabled {
+		client.Transport = &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return err
 	}
@@ -86,6 +109,83 @@ func healthcheck(args []string) error {
 		return fmt.Errorf("healthcheck returned HTTP %d", resp.StatusCode)
 	}
 	return nil
+}
+
+func defaultHealthcheckURL(configPath string) (string, bool, error) {
+	listen, fromFile, fileTLS, err := healthcheckConfig(configPath)
+	if err != nil {
+		return "", false, err
+	}
+	tlsEnabled := fileTLS
+	if !fromFile {
+		tlsEnabled, err = strconv.ParseBool(strings.TrimSpace(os.Getenv("ALERT_RELAY_TLS_ENABLED")))
+		if os.Getenv("ALERT_RELAY_TLS_ENABLED") == "" {
+			tlsEnabled = false
+		} else if err != nil {
+			return "", false, fmt.Errorf("ALERT_RELAY_TLS_ENABLED must be true or false")
+		}
+		listen = strings.TrimSpace(os.Getenv("ALERT_RELAY_HTTP_LISTEN"))
+	}
+	if strings.TrimSpace(listen) == "" {
+		listen = "127.0.0.1:8080"
+	}
+	host, port := healthcheckHostPort(listen)
+	scheme := "http"
+	if tlsEnabled {
+		scheme = "https"
+	}
+	return scheme + "://" + net.JoinHostPort(host, port) + "/healthz", tlsEnabled, nil
+}
+
+func healthcheckConfig(flagPath string) (listen string, found, tlsEnabled bool, err error) {
+	path := strings.TrimSpace(flagPath)
+	if path == "" {
+		path = strings.TrimSpace(os.Getenv("ALERT_RELAY_CONFIG"))
+	}
+	if path == "" {
+		if _, statErr := os.Stat("/config/config.yaml"); statErr == nil {
+			path = "/config/config.yaml"
+		}
+	}
+	if path == "" {
+		return "", false, false, nil
+	}
+	b, readErr := os.ReadFile(path)
+	if readErr != nil {
+		return "", true, false, readErr
+	}
+	var raw struct {
+		Server struct {
+			HTTPListen string `yaml:"http_listen"`
+			TLS        struct {
+				Enabled bool `yaml:"enabled"`
+			} `yaml:"tls"`
+		} `yaml:"server"`
+	}
+	if unmarshalErr := yaml.Unmarshal(b, &raw); unmarshalErr != nil {
+		return "", true, false, unmarshalErr
+	}
+	return raw.Server.HTTPListen, true, raw.Server.TLS.Enabled, nil
+}
+
+func healthcheckHostPort(listen string) (string, string) {
+	listen = strings.TrimSpace(listen)
+	host, port, err := net.SplitHostPort(listen)
+	if err != nil {
+		if colon := strings.LastIndexByte(listen, ':'); colon >= 0 && colon+1 < len(listen) {
+			host, port = listen[:colon], listen[colon+1:]
+		} else {
+			host, port = listen, "8080"
+		}
+	}
+	host = strings.Trim(host, "[]")
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		host = "127.0.0.1"
+	}
+	if port == "" {
+		port = "8080"
+	}
+	return host, port
 }
 
 func load(path string) (*config.RuntimeConfig, error) {
@@ -201,6 +301,9 @@ func serve(args []string) error {
 	api := httpapi.NewServer(cfg, st, lim, pool.Wake)
 	api.SetBreakerProbe(pool.BreakerOpen)
 	httpSrv := &http.Server{Addr: cfg.Server.HTTPListen, Handler: api, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second}
+	sig := make(chan os.Signal, 2)
+	signal.Notify(sig, syscall.SIGHUP, syscall.SIGTERM, syscall.SIGINT)
+	defer signal.Stop(sig)
 	var httpLn net.Listener
 	if cfg.Server.TLS.Enabled {
 		tc, e := httpapi.TLSConfig(cfg.Server.TLS)
@@ -235,9 +338,6 @@ func serve(args []string) error {
 		}
 		defer smtpSrv.Close()
 	}
-	sig := make(chan os.Signal, 2)
-	signal.Notify(sig, syscall.SIGHUP, syscall.SIGTERM, syscall.SIGINT)
-	defer signal.Stop(sig)
 	for {
 		switch <-sig {
 		case syscall.SIGHUP:

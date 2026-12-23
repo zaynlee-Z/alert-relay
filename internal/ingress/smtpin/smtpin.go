@@ -14,16 +14,15 @@ import (
 	"github.com/zaynlee-Z/alert-relay/internal/config"
 	"github.com/zaynlee-Z/alert-relay/internal/model"
 	"github.com/zaynlee-Z/alert-relay/internal/policy"
+	"github.com/zaynlee-Z/alert-relay/internal/render"
 	"github.com/zaynlee-Z/alert-relay/internal/router"
 	"github.com/zaynlee-Z/alert-relay/internal/store"
-	"html"
 	"io"
 	"mime"
 	"mime/multipart"
 	"mime/quotedprintable"
 	"net"
 	"net/mail"
-	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -66,8 +65,8 @@ func NewServer(cfg *config.RuntimeConfig, st *store.Store, args ...interface{}) 
 }
 func (s *Server) SetConfig(cfg *config.RuntimeConfig) {
 	s.current.Store(cfg)
-	s.Cfg = cfg
 	s.mu.Lock()
+	s.Cfg = cfg
 	maxRecipients := cfg.Server.SMTP.MaxRecipients
 	if maxRecipients <= 0 {
 		maxRecipients = 10
@@ -127,6 +126,9 @@ func (s *Server) Start() error {
 		srv.Addr = addr
 		srv.Domain = s.currentCfg().Server.SMTP.Domain
 		srv.TLSConfig = tlsCfg
+		if !s.currentCfg().Server.TLS.Enabled && s.currentCfg().Server.SMTP.RequireAuth {
+			srv.AllowInsecureAuth = true
+		}
 		srv.MaxRecipients = s.currentCfg().Server.SMTP.MaxRecipients
 		if srv.MaxRecipients <= 0 {
 			srv.MaxRecipients = 10
@@ -387,21 +389,22 @@ func (x *session) Data(r io.Reader) error {
 	}
 	subject, _ := new(mime.WordDecoder).DecodeHeader(msg.Header.Get("Subject"))
 	subject = model.SanitizeHeader(subject)
-	body := ExtractSafeText(raw, x.s.currentCfg().Server.SMTP.MaxBodyBytes, 5, 10)
+	body, safeHTML, extracted := ExtractSafeEmailContent(raw, x.s.currentCfg().Server.SMTP.MaxBodyBytes, 5, 10)
 	if !x.s.allowRate(x.src) {
 		return &smtp.SMTPError{Code: 450, EnhancedCode: smtp.EnhancedCode{4, 2, 9}, Message: "Rate limited"}
 	}
 	inputs := make([]store.EnqueueInput, 0, len(x.routes))
 	channelsToWake := make(map[string]struct{})
 	for route := range x.routes {
-		p := model.Payload{Title: subject, Body: body, Severity: model.SeverityWarning, Source: x.src.Name}
+		severity := inferSeverity(msg.Header, subject, body)
+		p := model.Payload{Title: subject, Body: body, Severity: severity, Source: x.src.Name, HTML: safeHTML, LogoURL: extracted.LogoURL, ExtractedLinks: extracted.Links}
 		chs, er := router.Resolve(x.s.currentCfg(), route, p.Severity)
 		if er != nil {
 			return &smtp.SMTPError{Code: 451, Message: er.Error()}
 		}
 		fp := policy.Fingerprint(x.src.Name, route, p.Severity, p.Title, p.Body)
 		pj, _ := json.Marshal(p)
-		inputs = append(inputs, store.EnqueueInput{Source: x.src.Name, Route: route, Severity: p.Severity, Fingerprint: fp, Payload: p, PayloadJSON: pj, ExpiresAt: time.Now().Add(x.s.currentCfg().Storage.EventTTL), Channels: chs})
+		inputs = append(inputs, store.EnqueueInput{Source: x.src.Name, Route: route, Severity: p.Severity, Fingerprint: fp, Payload: p, PayloadJSON: pj, ExpiresAt: time.Now().Add(x.s.currentCfg().Storage.EventTTL), Channels: chs, DedupWindow: x.src.DedupWindow})
 		for _, ch := range chs {
 			channelsToWake[ch] = struct{}{}
 		}
@@ -439,14 +442,26 @@ func remoteIP(a net.Addr) net.IP {
 }
 
 func ExtractSafeText(raw []byte, maxBody int64, maxDepth, maxParts int) string {
+	plain, _ := ExtractSafeContent(raw, maxBody, maxDepth, maxParts)
+	return plain
+}
+
+// ExtractSafeContent returns readable text and a sanitized HTML alternative.
+func ExtractSafeContent(raw []byte, maxBody int64, maxDepth, maxParts int) (string, string) {
+	body, safe, _ := ExtractSafeEmailContent(raw, maxBody, maxDepth, maxParts)
+	return body, safe
+}
+
+// ExtractSafeEmailContent returns readable text, sanitized HTML, and DOM-derived metadata.
+func ExtractSafeEmailContent(raw []byte, maxBody int64, maxDepth, maxParts int) (string, string, render.ExtractedHTML) {
 	msg, e := mail.ReadMessage(bytes.NewReader(raw))
 	if e != nil {
-		return ""
+		return "", "", render.ExtractedHTML{}
 	}
 	if maxBody <= 0 {
 		maxBody = 32768
 	}
-	var plain, htmlText string
+	var plain, rawHTML string
 	parts := 0
 	var walk func(*multipart.Reader, int)
 	walk = func(mr *multipart.Reader, depth int) {
@@ -475,13 +490,17 @@ func ExtractSafeText(raw []byte, maxBody int64, maxDepth, maxParts int) string {
 			if strings.Contains(disp, "attachment") || (!strings.HasPrefix(media, "text/") && media != "") {
 				continue
 			}
-			b, _ := io.ReadAll(io.LimitReader(p, maxBody+1))
+			readLimit := maxBody + 1
+			if media == "text/html" {
+				readLimit = min64(maxBody*4, 128*1024) + 1
+			}
+			b, _ := io.ReadAll(io.LimitReader(p, readLimit))
 			b = decodeTransferEncoding(b, p.Header.Get("Content-Transfer-Encoding"))
 			if media == "text/plain" && plain == "" {
 				plain = cleanText(string(b))
 			}
-			if media == "text/html" && htmlText == "" {
-				htmlText = stripHTML(string(b))
+			if media == "text/html" && rawHTML == "" {
+				rawHTML = string(b)
 			}
 		}
 	}
@@ -491,18 +510,31 @@ func ExtractSafeText(raw []byte, maxBody int64, maxDepth, maxParts int) string {
 			walk(multipart.NewReader(msg.Body, b), 1)
 		}
 	} else {
-		b, _ := io.ReadAll(io.LimitReader(msg.Body, maxBody+1))
+		readLimit := maxBody + 1
+		if ct == "text/html" {
+			readLimit = min64(maxBody*4, 128*1024) + 1
+		}
+		b, _ := io.ReadAll(io.LimitReader(msg.Body, readLimit))
 		b = decodeTransferEncoding(b, msg.Header.Get("Content-Transfer-Encoding"))
 		if ct == "text/html" {
-			htmlText = stripHTML(string(b))
+			rawHTML = string(b)
 		} else {
 			plain = cleanText(string(b))
 		}
 	}
+	x := render.ExtractFromHTML(rawHTML)
+	safeHTML := render.SanitizeHTML(rawHTML)
 	if plain != "" {
-		return truncate(plain, maxBody)
+		return truncate(plain, maxBody), truncate(safeHTML, min64(maxBody*4, 128*1024)), x
 	}
-	return truncate(htmlText, maxBody)
+	return truncate(x.Text, maxBody), truncate(safeHTML, min64(maxBody*4, 128*1024)), x
+}
+
+func min64(a, b int64) int64 {
+	if a < b {
+		return a
+	}
+	return b
 }
 
 func decodeTransferEncoding(b []byte, encoding string) []byte {
@@ -520,24 +552,48 @@ func decodeTransferEncoding(b []byte, encoding string) []byte {
 }
 
 func cleanText(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
 	var b strings.Builder
 	for _, r := range s {
-		if r == '\r' || r == '\n' || r == 0 || r < 32 && r != '\t' {
+		if r == 0 || r == 127 || (r < 32 && r != '\n' && r != '\t') {
 			continue
 		}
 		b.WriteRune(r)
 	}
-	return strings.TrimSpace(b.String())
+	return strings.TrimSpace(collapseNewlines(b.String()))
 }
 
-var (
-	blockTagRE = regexp.MustCompile(`(?is)<(?:script|style)[^>]*>.*?</(?:script|style)>`)
-	tagRE      = regexp.MustCompile(`(?is)<[^>]+>`)
-)
+func collapseNewlines(s string) string {
+	for strings.Contains(s, "\n\n\n") {
+		s = strings.ReplaceAll(s, "\n\n\n", "\n\n")
+	}
+	return s
+}
 
-func stripHTML(s string) string {
-	s = blockTagRE.ReplaceAllString(s, " ")
-	return cleanText(html.UnescapeString(tagRE.ReplaceAllString(s, " ")))
+func inferSeverity(h mail.Header, subject, body string) model.Severity {
+	xp := strings.TrimSpace(h.Get("X-Priority"))
+	importance := strings.ToLower(strings.TrimSpace(h.Get("Importance")))
+	priority := strings.ToLower(strings.TrimSpace(h.Get("Priority")))
+	upper := strings.ToUpper(subject + " " + body)
+	criticalPriority := xp == "1" || xp == "2" || importance == "high" || priority == "urgent"
+	for _, marker := range []string{"[CRITICAL]", "[FATAL]", "[ERROR]", "[ALERT]", "[DOWN]"} {
+		if strings.Contains(upper, marker) || criticalPriority {
+			return model.SeverityCritical
+		}
+	}
+	for _, marker := range []string{"[RESOLVED]", "[RECOVERY]", "[RECOVERED]", "[OK]", "[INFO]"} {
+		if strings.Contains(upper, marker) {
+			return model.SeverityInfo
+		}
+	}
+	low := strings.ToLower(subject + " " + body)
+	for _, marker := range []string{"verification code", "security code", "login code", "one-time", "验证码", "校验码", "动态码"} {
+		if strings.Contains(low, marker) {
+			return model.SeverityInfo
+		}
+	}
+	return model.SeverityWarning
 }
 func truncate(s string, n int64) string {
 	r := []rune(s)

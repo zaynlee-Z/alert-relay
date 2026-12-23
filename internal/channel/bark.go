@@ -7,28 +7,30 @@ import (
 	"fmt"
 	"github.com/zaynlee-Z/alert-relay/internal/config"
 	"github.com/zaynlee-Z/alert-relay/internal/model"
+	"github.com/zaynlee-Z/alert-relay/internal/render"
 	"io"
 	"net/http"
 )
 
 type BarkSender struct {
-	Name   string
-	Config config.ChannelConfig
-	Client *http.Client
+	Name       string
+	Config     config.ChannelConfig
+	Client     *http.Client
+	RenderOpts render.Options
 }
 
 func NewBarkSender(n string, c config.ChannelConfig) *BarkSender {
 	return &BarkSender{Name: n, Config: c, Client: newHTTPClient(c)}
 }
 func (s *BarkSender) Send(ctx context.Context, e model.Event, d model.Delivery) (DeliveryResult, error) {
-	level := "passive"
-	if e.Severity == model.SeverityWarning {
-		level = "active"
+	msg := render.RenderBarkWithOptions(e, s.renderOpts())
+	payload := map[string]any{"title": msg.Title, "subtitle": msg.Subtitle, "body": msg.Body, "group": s.Config.Group, "level": msg.Level}
+	if msg.Copy != "" {
+		payload["copy"] = msg.Copy
+	} else if msg.URL != "" {
+		payload["url"] = msg.URL
 	}
-	if e.Severity == model.SeverityCritical {
-		level = "timeSensitive"
-	}
-	b, _ := json.Marshal(map[string]string{"title": e.Payload.Title, "body": e.Payload.Body, "group": s.Config.Group, "level": level})
+	b, _ := json.Marshal(payload)
 	target := s.Config.ResolvedURL
 	if target == "" {
 		target = s.Config.URL
@@ -48,6 +50,13 @@ func (s *BarkSender) Send(ctx context.Context, e model.Event, d model.Delivery) 
 		return DeliveryResult{Code: resp.StatusCode}, classify(resp.StatusCode, 0, fmt.Errorf("bark status %d", resp.StatusCode))
 	}
 	return DeliveryResult{Code: resp.StatusCode}, nil
+}
+
+func (s *BarkSender) renderOpts() render.Options {
+	if s.RenderOpts == (render.Options{}) {
+		return render.DefaultOptions()
+	}
+	return s.RenderOpts
 }
 
 func NewBark(name string, c config.ChannelConfig) Sender { return NewBarkSender(name, c) }

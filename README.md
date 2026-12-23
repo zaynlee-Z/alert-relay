@@ -12,7 +12,7 @@ cp deploy/.env.example deploy/.env
 docker compose -f deploy/docker-compose.yaml up -d
 ```
 
-For a local binary, export the same variables from `deploy/.env` and run `./alert-relay validate` followed by `./alert-relay serve`. The command auto-detects `ALERT_RELAY_CONFIG` or `/config/config.yaml` before falling back to pure environment mode.
+For a local binary, export the same variables from `deploy/.env` and run `./alert-relay validate` followed by `./alert-relay serve`. For non-root bare-metal runs, set `ALERT_RELAY_DB_PATH=./alert-relay.db ALERT_RELAY_ADMIN_SOCKET=./admin.sock`. The command auto-detects `ALERT_RELAY_CONFIG` or `/config/config.yaml` before falling back to pure environment mode.
 
 Advanced deployments can mount a YAML file for multiple sources and routes.
 
@@ -50,6 +50,10 @@ vpskit and Komari webhooks can post their JSON payloads to `/v1/notify/default`.
 ## SMTP integration
 
 Enable `server.smtp`, authenticate with a configured source, and deliver to a route alias such as `critical@alerts.example`. A local msmtp client can use the SMTP listener as its host and submit a normal message with `From`, `To`, and `Subject` headers.
+
+## Templates, themes, and locales
+
+Built-in layouts work without an app adapter and cover `verification`, `alert`, and `digest` messages. Set `ALERT_RELAY_LOCALE`, `ALERT_RELAY_THEME`, `ALERT_RELAY_RENDER_ALIGN`, and `ALERT_RELAY_RENDER_LOGO` in the environment, or use the matching `render.locale`, `render.theme`, `render.align`, and `render.logo` YAML fields.
 
 ## Operations
 

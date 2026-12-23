@@ -29,6 +29,12 @@ storage:
     enabled: true
     active_key_id: k1
     key_env: ALERT_RELAY_MASTER_KEY
+# Optional notification rendering controls.
+# render:
+#   locale: zh
+#   theme: clean
+#   align: smart
+#   logo: auto
 sources:
   - name: generic
     token_env: SOURCE_API_TOKEN

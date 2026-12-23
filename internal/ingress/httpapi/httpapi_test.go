@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"bytes"
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
@@ -81,6 +82,29 @@ func TestNotifyFormatsAuthAndWake(t *testing.T) {
 	s.ServeHTTP(w, r)
 	if w.Code != 403 {
 		t.Fatalf("route %d", w.Code)
+	}
+}
+
+func TestNotifyPreservesCallerSourceInPayload(t *testing.T) {
+	s, st := testServer(t, nil)
+	defer st.Close()
+	s.cfg.Server.MaxBodyBytes = 512
+	for _, source := range []string{"komari", "vpskit"} {
+		body := fmt.Sprintf(`{"title":"T-%s","body":"B","severity":"warning","source":"%s"}`, source, source)
+		w := req(s, "POST", "/v1/notify", "application/json", body, "secret")
+		if w.Code != 202 {
+			t.Fatalf("source %q status %d: %s", source, w.Code, w.Body.String())
+		}
+		claimed, err := st.ClaimNext(context.Background(), "ch", time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if claimed == nil {
+			t.Fatalf("source %q was not queued", source)
+		}
+		if claimed.Event.Source != "src" || claimed.Payload.Source != source {
+			t.Fatalf("source %q persisted event source=%q payload source=%q", source, claimed.Event.Source, claimed.Payload.Source)
+		}
 	}
 }
 func TestNotifyIdempotencyDedupAndOversize(t *testing.T) {

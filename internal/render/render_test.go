@@ -1,0 +1,189 @@
+package render
+
+import (
+	"strings"
+	"testing"
+	"time"
+	"unicode/utf8"
+
+	"github.com/zaynlee-Z/alert-relay/internal/model"
+	h "golang.org/x/net/html"
+)
+
+func testEvent() model.Event {
+	return model.Event{EventID: "evt-1", Source: "vpskit", Route: "alerts", Severity: model.SeverityCritical, ReceivedAt: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC), Payload: model.Payload{Title: "Disk <full>", Host: "hk-01", Body: "[critical] Disk: 95%\nsource 192.0.2.1 service ssh.service\nMessage: <unsafe>", Tags: []string{"prod"}, ActionURL: "https://example.com/details"}}
+}
+
+func TestBuiltInEmailEscapesAndRendersFacts(t *testing.T) {
+	subject, plain, body := RenderEmail(testEvent())
+	if !strings.Contains(subject, "[严重]") || strings.Contains(body, "<full>") || !strings.Contains(body, "192.0.2.1") || !strings.Contains(body, "#") {
+		t.Fatalf("unexpected rendered email subject=%q body=%q", subject, body)
+	}
+	if !strings.Contains(plain, "Host: hk-01") || !strings.Contains(body, "#DC2626") || strings.Contains(body, "View Details") {
+		t.Fatalf("missing email content plain=%q", plain)
+	}
+}
+
+func TestPayloadSourceIsPreferredForDisplay(t *testing.T) {
+	e := testEvent()
+	e.Source = "authenticated-source"
+	e.Payload.Source = "komari"
+	if got := ParseContent(e).Source; got != "komari" {
+		t.Fatalf("display source = %q", got)
+	}
+}
+
+func TestParseContentSkipsRedundantTimeAndSourceFacts(t *testing.T) {
+	e := testEvent()
+	e.Payload.Source = "Komari"
+	e.Payload.Body = "Time: 2026-01-02 03:04:05 UTC\nSource: komari\nStatus: healthy"
+	p := ParseContent(e)
+	if len(p.Fields) != 1 || p.Fields[0].Label != "Status" || p.Fields[0].Value != "healthy" {
+		t.Fatalf("unexpected fields=%+v", p.Fields)
+	}
+}
+
+func TestSeverityResolutionRequiresAllRecoveredItems(t *testing.T) {
+	mixed := ParsedContent{Severity: model.SeverityInfo, Items: []AlertItem{
+		{Title: "Recovered", Severity: model.SeverityInfo},
+		{Title: "Disk", Severity: model.SeverityCritical},
+	}}
+	sev, _, _, _, label, _ := severityInfo(mixed)
+	if sev != model.SeverityCritical || label != "CRITICAL" {
+		t.Fatalf("mixed severity=%q label=%q", sev, label)
+	}
+	pure := ParsedContent{Severity: model.SeverityWarning, Items: []AlertItem{
+		{Title: "Recovered", Severity: model.SeverityInfo},
+		{Title: "Recovered", Severity: model.SeverityInfo},
+	}}
+	sev, _, _, _, label, border := severityInfo(pure)
+	if sev != model.SeverityInfo || label != "RESOLVED" || border != "#A7F3D0" {
+		t.Fatalf("resolved severity=%q label=%q border=%q", sev, label, border)
+	}
+}
+
+func TestEmailSubjectKeepsSeverityPrefixButHeadlineDoesNot(t *testing.T) {
+	e := testEvent()
+	subject, _, body := RenderEmail(e)
+	if !strings.HasPrefix(subject, "[严重]") {
+		t.Fatalf("subject=%q", subject)
+	}
+	if !strings.Contains(body, "<h1") || strings.Contains(body, "<h1 style=\"font-size:20px;font-weight:700;line-height:1.35;color:#111827;margin:0;\">[CRITICAL]") {
+		t.Fatalf("headline retained severity prefix: %q", body)
+	}
+}
+
+func TestResolvedTelegramUsesCleanHeadline(t *testing.T) {
+	e := testEvent()
+	e.Payload.Title = "Recovered disk"
+	e.Payload.Severity = model.SeverityInfo
+	e.Severity = model.SeverityInfo
+	e.Payload.Body = "Recovered: disk is healthy"
+	telegram := RenderTelegramHTML(e)
+	if !strings.Contains(telegram, "🟢") || strings.Contains(telegram, "[INFO]") || !strings.Contains(telegram, "Recovered disk") {
+		t.Fatalf("unexpected resolved telegram output=%q", telegram)
+	}
+}
+
+func TestResolvedEmailUsesResolvedSubjectPrefix(t *testing.T) {
+	e := testEvent()
+	e.Payload.Title = "vpskit patrol (hk-edge-01)"
+	e.Payload.Severity = model.SeverityInfo
+	e.Severity = model.SeverityInfo
+	e.Payload.Body = "Recovered: disk is healthy"
+	subject, _, body := RenderEmail(e)
+	if subject != "[已恢复] vpskit patrol (hk-edge-01)" || strings.Contains(body, "View Details") {
+		t.Fatalf("unexpected resolved email subject=%q body=%q", subject, body)
+	}
+}
+
+func TestPassthroughSanitizesMarkup(t *testing.T) {
+	e := testEvent()
+	e.Payload.HTML = `<table onclick="bad"><tr><td>Vaultwarden</td></tr></table><script>alert(1)</script><a href="javascript:alert(1)">x</a>`
+	subject, plain, body := RenderEmail(e)
+	if !strings.Contains(subject, "[严重]") || strings.Contains(body, "script") || strings.Contains(body, "onclick") || strings.Contains(body, "javascript:") || plain == "" {
+		t.Fatalf("unsafe passthrough subject=%q plain=%q body=%q", subject, plain, body)
+	}
+}
+
+func TestTelegramAndBarkAreBounded(t *testing.T) {
+	e := testEvent()
+	e.Payload.Body = strings.Repeat("<&>", 3000)
+	telegram := RenderTelegramHTML(e)
+	if len([]rune(telegram)) > 3950 || strings.Count(telegram, "<b>") != strings.Count(telegram, "</b>") || strings.Count(telegram, "<code>") != strings.Count(telegram, "</code>") || strings.Count(telegram, "<i>") != strings.Count(telegram, "</i>") || strings.Contains(telegram, "<&>") {
+		t.Fatalf("invalid telegram output length=%d", len([]rune(telegram)))
+	}
+	title, bark := RenderBark(e)
+	if !strings.HasPrefix(title, "[CRITICAL]") || len([]rune(bark)) > 1500 {
+		t.Fatalf("invalid bark output title=%q length=%d", title, len([]rune(bark)))
+	}
+}
+
+func TestDecoupledLayoutsLocaleThemeAndOTP(t *testing.T) {
+	e := model.Event{EventID: "otp-1", Severity: model.SeverityInfo, Payload: model.Payload{Title: "Login verification", Body: "Your verification code is 849201", Source: "saas"}}
+	v := BuildViewModel(e, DefaultOptions())
+	if v.Layout != LayoutVerification || v.OTP != "849201" {
+		t.Fatalf("verification view=%+v", v)
+	}
+	subject, _, email := RenderEmailWithOptions(e, Options{Locale: "en", Theme: "slate", Align: "center", Logo: "off"})
+	if strings.Contains(subject, "849201") || !strings.Contains(email, "#EEF2F7") || !strings.Contains(email, "VERIFICATION CODE") {
+		t.Fatalf("unexpected localized render subject=%q", subject)
+	}
+	if got := RenderTelegram(e, DefaultOptions()); len(got.InlineButtons) == 0 || got.InlineButtons[0][0].CopyText != "849201" {
+		t.Fatalf("telegram buttons=%+v", got.InlineButtons)
+	}
+	bark := RenderBarkWithOptions(e, DefaultOptions())
+	if bark.Copy != "849201" || bark.URL != "" {
+		t.Fatalf("bark=%+v", bark)
+	}
+}
+
+func TestExtractOTPAllowsUUIDAndColonContext(t *testing.T) {
+	if got := extractOTP("验证码：849201\nrequest 550e8400-e29b-41d4-a716-446655440000"); got != "849201" {
+		t.Fatalf("otp=%q", got)
+	}
+}
+
+func TestDOMExtractionRejectsUnsafeAndTrackingContent(t *testing.T) {
+	x := ExtractFromHTML(`<div>One</div><div>Two<br>Three</div><script>hidden</script><a href="javascript:bad">bad</a><a href="https://user:pass@evil.test/x">bad</a><a href="https://example.test/unsubscribe">noise</a><a href="https://example.test/go">Go</a><img src="https://example.test/1x1.gif" width="1" height="1"><img alt="Brand logo" src="https://example.test/logo.png">`)
+	if strings.Contains(x.Text, "hidden") || len(x.Links) != 1 || x.LogoURL == "" || !strings.Contains(x.Text, "One\nTwo") {
+		t.Fatalf("extracted=%+v", x)
+	}
+	safe := SanitizeHTML(`<div onclick="bad"><script>x</script><a href="javascript:bad">x</a><b>ok</b></div>`)
+	if strings.Contains(safe, "script") || strings.Contains(safe, "onclick") || strings.Contains(safe, "javascript") || !strings.Contains(safe, "ok") {
+		t.Fatalf("sanitized=%q", safe)
+	}
+}
+
+func TestDOMExtractionRejectsPrivateAndInternalLogos(t *testing.T) {
+	for _, src := range []string{"https://127.0.0.2/logo.png", "https://10.0.0.5/logo.png", "https://192.168.1.1/logo.png", "https://intranet.internal/logo.png"} {
+		x := ExtractFromHTML(`<img alt="logo" src="` + src + `">`)
+		if x.LogoURL != "" {
+			t.Fatalf("unsafe logo %q accepted as %q", src, x.LogoURL)
+		}
+	}
+}
+
+func TestSanitizeHTMLTruncatesUTF8AtTagBoundary(t *testing.T) {
+	got := SanitizeHTML(`<p>` + strings.Repeat("界", maxHTMLBytes) + `</p>`)
+	if !utf8.ValidString(got) {
+		t.Fatal("sanitized HTML is not valid UTF-8")
+	}
+	if _, err := h.Parse(strings.NewReader(got)); err != nil {
+		t.Fatalf("sanitized HTML has an invalid tag boundary: %v", err)
+	}
+	if strings.HasSuffix(got, "<") || strings.Contains(got, "<p>界</p><") {
+		t.Fatalf("sanitized HTML appears truncated inside a tag: %q", got[len(got)-32:])
+	}
+}
+
+func TestTruncateTelegramHTMLPreservesTagsAfterPlainText(t *testing.T) {
+	input := "prefix text <b>bold content</b> <code>123456</code> <blockquote>quoted text</blockquote> <a href=\"https://example.com\">link text</a>"
+	got := truncateTelegramHTML(input, 42)
+	if len([]rune(got)) > 42 || strings.Contains(got, "<b>bold content</b>") && !strings.Contains(got, "</b>") {
+		t.Fatalf("invalid truncation %q", got)
+	}
+	if strings.Contains(got, "prefix text <") && !strings.Contains(got, "</b>") && strings.Contains(got, "<b>") {
+		t.Fatalf("unbalanced tag %q", got)
+	}
+}

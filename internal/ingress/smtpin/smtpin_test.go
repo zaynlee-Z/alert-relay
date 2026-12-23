@@ -9,6 +9,7 @@ import (
 	"github.com/zaynlee-Z/alert-relay/internal/model"
 	"github.com/zaynlee-Z/alert-relay/internal/store"
 	"net"
+	"net/mail"
 	"strings"
 	"testing"
 	"time"
@@ -31,6 +32,34 @@ func TestExtractSafeTextVariants(t *testing.T) {
 	long := "Content-Type: text/plain\r\n\r\nabcdefgh"
 	if got := ExtractSafeText([]byte(long), 3, 5, 10); got != "abc" {
 		t.Fatalf("truncate %q", got)
+	}
+}
+
+func TestExtractSafeEmailContentPreservesHTMLMetadataAndLines(t *testing.T) {
+	raw := "From: a@b\r\nSubject: Login verification code\r\nContent-Type: multipart/alternative; boundary=xx\r\n\r\n--xx\r\nContent-Type: text/plain\r\n\r\nline one\r\nline two\r\n\r\nline three\r\n--xx\r\nContent-Type: text/html\r\n\r\n<div>line one</div><div>line two</div><img alt=\"Brand logo\" src=\"https://example.com/logo.png\"><a href=\"https://example.com/login\">Sign in</a>\r\n--xx--\r\n"
+	body, safe, x := ExtractSafeEmailContent([]byte(raw), 1000, 5, 10)
+	if !strings.Contains(body, "line one\nline two") || strings.Contains(body, "\n\n\n") || !strings.Contains(safe, "logo.png") || x.LogoURL == "" || len(x.Links) != 1 {
+		t.Fatalf("body=%q safe=%q extracted=%+v", body, safe, x)
+	}
+	if got := inferSeverity(mail.Header{}, "Login verification code", body); got != model.SeverityInfo {
+		t.Fatalf("severity=%q", got)
+	}
+}
+
+func TestExtractSafeEmailContentOmitsHiddenPreheader(t *testing.T) {
+	raw := "From: sender@example.test\r\n" +
+		"To: alerts@example.test\r\n" +
+		"Content-Type: text/html; charset=utf-8\r\n\r\n" +
+		`<div style="display:none">hidden preheader</div><p>Real body</p>`
+	body, _, _ := ExtractSafeEmailContent([]byte(raw), 1000, 5, 10)
+	if strings.Contains(body, "hidden preheader") || !strings.Contains(body, "Real body") {
+		t.Fatalf("unexpected extracted body %q", body)
+	}
+}
+
+func TestInferSeverityHTMLCriticalMarker(t *testing.T) {
+	if got := inferSeverity(mail.Header{}, "[CRITICAL] Disk down", "<div>alert</div>"); got != model.SeverityCritical {
+		t.Fatalf("severity=%q", got)
 	}
 }
 

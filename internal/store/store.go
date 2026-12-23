@@ -136,7 +136,29 @@ func Open(path string, args ...interface{}) (*Store, error) {
 func NewStore(path string, args ...interface{}) (*Store, error) { return Open(path, args...) }
 func OpenWithOptions(opts Options) (*Store, error)              { return Open(opts.DBPath, opts) }
 func (s *Store) migrate() error {
-	_, err := s.db.Exec(`CREATE TABLE IF NOT EXISTS events(event_id TEXT PRIMARY KEY,source TEXT NOT NULL,route TEXT NOT NULL,severity TEXT NOT NULL,fingerprint BLOB NOT NULL,payload_enc BLOB NOT NULL,payload_bytes INTEGER NOT NULL,received_at INTEGER NOT NULL,expires_at INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS events_fp_idx ON events(source,fingerprint,received_at); CREATE TABLE IF NOT EXISTS idempotency_keys(source TEXT NOT NULL,idempotency_key TEXT NOT NULL,fingerprint BLOB NOT NULL,event_id TEXT NOT NULL REFERENCES events(event_id) ON DELETE CASCADE,expires_at INTEGER NOT NULL,PRIMARY KEY(source,idempotency_key)); CREATE TABLE IF NOT EXISTS deliveries(delivery_id INTEGER PRIMARY KEY AUTOINCREMENT,event_id TEXT NOT NULL REFERENCES events(event_id) ON DELETE CASCADE,channel TEXT NOT NULL,state TEXT NOT NULL CHECK(state IN ('pending','leased','succeeded','dead','suppressed')),attempt INTEGER NOT NULL DEFAULT 0,next_attempt_at INTEGER NOT NULL,lease_token BLOB,lease_until INTEGER,last_code INTEGER,last_error_enc BLOB,created_at INTEGER NOT NULL,sent_at INTEGER,UNIQUE(event_id,channel)); CREATE INDEX IF NOT EXISTS deliveries_ready_idx ON deliveries(channel,state,next_attempt_at); CREATE INDEX IF NOT EXISTS deliveries_lease_idx ON deliveries(state,lease_until)`)
+	_, err := s.db.Exec(`CREATE TABLE IF NOT EXISTS events(event_id TEXT PRIMARY KEY,source TEXT NOT NULL,route TEXT NOT NULL,severity TEXT NOT NULL,fingerprint BLOB NOT NULL,payload_enc BLOB NOT NULL,payload_bytes INTEGER NOT NULL,received_at INTEGER NOT NULL,expires_at INTEGER NOT NULL,repeat_count INTEGER NOT NULL DEFAULT 1); CREATE INDEX IF NOT EXISTS events_fp_idx ON events(source,fingerprint,received_at); CREATE TABLE IF NOT EXISTS idempotency_keys(source TEXT NOT NULL,idempotency_key TEXT NOT NULL,fingerprint BLOB NOT NULL,event_id TEXT NOT NULL REFERENCES events(event_id) ON DELETE CASCADE,expires_at INTEGER NOT NULL,PRIMARY KEY(source,idempotency_key)); CREATE TABLE IF NOT EXISTS deliveries(delivery_id INTEGER PRIMARY KEY AUTOINCREMENT,event_id TEXT NOT NULL REFERENCES events(event_id) ON DELETE CASCADE,channel TEXT NOT NULL,state TEXT NOT NULL CHECK(state IN ('pending','leased','succeeded','dead','suppressed')),attempt INTEGER NOT NULL DEFAULT 0,next_attempt_at INTEGER NOT NULL,lease_token BLOB,lease_until INTEGER,last_code INTEGER,last_error_enc BLOB,created_at INTEGER NOT NULL,sent_at INTEGER,UNIQUE(event_id,channel)); CREATE INDEX IF NOT EXISTS deliveries_ready_idx ON deliveries(channel,state,next_attempt_at); CREATE INDEX IF NOT EXISTS deliveries_lease_idx ON deliveries(state,lease_until)`)
+	if err != nil {
+		return err
+	}
+	rows, err := s.db.Query(`PRAGMA table_info(events)`)
+	if err != nil {
+		return err
+	}
+	hasRepeat := false
+	for rows.Next() {
+		var cid int
+		var name, typ string
+		var notnull, pk int
+		var def any
+		_ = rows.Scan(&cid, &name, &typ, &notnull, &def, &pk)
+		if name == "repeat_count" {
+			hasRepeat = true
+		}
+	}
+	rows.Close()
+	if !hasRepeat {
+		_, err = s.db.Exec(`ALTER TABLE events ADD COLUMN repeat_count INTEGER NOT NULL DEFAULT 1`)
+	}
 	return err
 }
 func nowMS(t time.Time) int64  { return t.UnixMilli() }
@@ -212,18 +234,7 @@ func (s *Store) Enqueue(ctx context.Context, in EnqueueInput) (res EnqueueResult
 		return
 	}
 	defer s.rollback()
-	used, e := s.bytesUsed()
-	if e != nil {
-		return res, e
-	}
-	projected := int64(len(in.PayloadJSON) + len(in.Channels)*4096 + 1024)
-	if used+projected > s.maxDBBytes {
-		_, _ = s.db.Exec("PRAGMA wal_checkpoint(PASSIVE)")
-		used, _ = s.bytesUsed()
-	}
-	if used+projected > s.maxDBBytes {
-		return res, ErrStorageFull
-	}
+	var e error
 	now := nowMS(in.ReceivedAt)
 	if in.IdempotencyKey != "" {
 		var fp []byte
@@ -240,18 +251,44 @@ func (s *Store) Enqueue(ctx context.Context, in EnqueueInput) (res EnqueueResult
 			_, _ = s.db.Exec(`DELETE FROM idempotency_keys WHERE source=? AND idempotency_key=?`, in.Source, in.IdempotencyKey)
 		}
 	}
+	used, e := s.bytesUsed()
+	if e != nil {
+		return res, e
+	}
+	projected := int64(len(in.PayloadJSON) + len(in.Channels)*4096 + 1024)
+	if used+projected > s.maxDBBytes {
+		_, _ = s.db.Exec("PRAGMA wal_checkpoint(PASSIVE)")
+		used, _ = s.bytesUsed()
+	}
+	if used+projected > s.maxDBBytes {
+		return res, ErrStorageFull
+	}
 	if in.DedupWindow > 0 {
 		var id string
 		e = s.db.QueryRow(`SELECT event_id FROM events WHERE source=? AND fingerprint=? AND received_at>=? ORDER BY received_at DESC LIMIT 1`, in.Source, in.Fingerprint, nowMS(in.ReceivedAt.Add(-in.DedupWindow))).Scan(&id)
 		if e == nil {
+			r, e := s.db.Exec(`UPDATE events SET repeat_count=repeat_count+1 WHERE event_id=? AND EXISTS (SELECT 1 FROM deliveries WHERE event_id=? AND state='pending')`, id, id)
+			if e != nil {
+				return res, e
+			}
+			if n, e := r.RowsAffected(); e != nil {
+				return res, e
+			} else if n > 0 {
+				if e = s.commit(); e != nil {
+					return res, e
+				}
+			}
 			return EnqueueResult{EventID: id, Status: "suppressed"}, nil
 		}
 	}
+	var prior int
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM events WHERE source=? AND fingerprint=? AND received_at>=?`, in.Source, in.Fingerprint, nowMS(in.ReceivedAt.Add(-time.Hour))).Scan(&prior)
+	repeatCount := prior + 1
 	enc, e := s.crypt(in.PayloadJSON, in.EventID+"|events|payload_enc")
 	if e != nil {
 		return res, e
 	}
-	_, e = s.db.Exec(`INSERT INTO events(event_id,source,route,severity,fingerprint,payload_enc,payload_bytes,received_at,expires_at) VALUES(?,?,?,?,?,?,?,?,?)`, in.EventID, in.Source, in.Route, string(in.Severity), in.Fingerprint, enc, len(in.PayloadJSON), now, nowMS(in.ExpiresAt))
+	_, e = s.db.Exec(`INSERT INTO events(event_id,source,route,severity,fingerprint,payload_enc,payload_bytes,received_at,expires_at,repeat_count) VALUES(?,?,?,?,?,?,?,?,?,?)`, in.EventID, in.Source, in.Route, string(in.Severity), in.Fingerprint, enc, len(in.PayloadJSON), now, nowMS(in.ExpiresAt), repeatCount)
 	if e != nil {
 		return res, e
 	}
@@ -340,15 +377,25 @@ func (s *Store) EnqueueBatch(ctx context.Context, items []EnqueueInput) ([]Enque
 		if in.DedupWindow > 0 {
 			var id string
 			if e := s.db.QueryRow(`SELECT event_id FROM events WHERE source=? AND fingerprint=? AND received_at>=? ORDER BY received_at DESC LIMIT 1`, in.Source, in.Fingerprint, nowMS(in.ReceivedAt.Add(-in.DedupWindow))).Scan(&id); e == nil {
+				r, e := s.db.Exec(`UPDATE events SET repeat_count=repeat_count+1 WHERE event_id=? AND EXISTS (SELECT 1 FROM deliveries WHERE event_id=? AND state='pending')`, id, id)
+				if e != nil {
+					return nil, e
+				}
+				if _, e = r.RowsAffected(); e != nil {
+					return nil, e
+				}
 				results = append(results, EnqueueResult{EventID: id, Status: "suppressed"})
 				continue
 			}
 		}
+		var prior int
+		_ = s.db.QueryRow(`SELECT COUNT(*) FROM events WHERE source=? AND fingerprint=? AND received_at>=?`, in.Source, in.Fingerprint, nowMS(in.ReceivedAt.Add(-time.Hour))).Scan(&prior)
+		repeatCount := prior + 1
 		enc, e := s.crypt(in.PayloadJSON, in.EventID+"|events|payload_enc")
 		if e != nil {
 			return nil, e
 		}
-		if _, e = s.db.Exec(`INSERT INTO events(event_id,source,route,severity,fingerprint,payload_enc,payload_bytes,received_at,expires_at) VALUES(?,?,?,?,?,?,?,?,?)`, in.EventID, in.Source, in.Route, string(in.Severity), in.Fingerprint, enc, len(in.PayloadJSON), now, nowMS(in.ExpiresAt)); e != nil {
+		if _, e = s.db.Exec(`INSERT INTO events(event_id,source,route,severity,fingerprint,payload_enc,payload_bytes,received_at,expires_at,repeat_count) VALUES(?,?,?,?,?,?,?,?,?,?)`, in.EventID, in.Source, in.Route, string(in.Severity), in.Fingerprint, enc, len(in.PayloadJSON), now, nowMS(in.ExpiresAt), repeatCount); e != nil {
 			return nil, e
 		}
 		if in.IdempotencyKey != "" {
@@ -413,8 +460,8 @@ func (s *Store) ClaimNext(ctx context.Context, channel string, leaseDuration tim
 		}
 		var source, route, sev string
 		var fp, enc []byte
-		var pbytes, received, expires int64
-		e = s.db.QueryRow(`SELECT source,route,severity,fingerprint,payload_enc,payload_bytes,received_at,expires_at FROM events WHERE event_id=?`, eid).Scan(&source, &route, &sev, &fp, &enc, &pbytes, &received, &expires)
+		var pbytes, received, expires, repeatCount int64
+		e = s.db.QueryRow(`SELECT source,route,severity,fingerprint,payload_enc,payload_bytes,received_at,expires_at,repeat_count FROM events WHERE event_id=?`, eid).Scan(&source, &route, &sev, &fp, &enc, &pbytes, &received, &expires, &repeatCount)
 		if e != nil {
 			return nil, e
 		}
@@ -429,7 +476,10 @@ func (s *Store) ClaimNext(ctx context.Context, channel string, leaseDuration tim
 		if e = s.commit(); e != nil {
 			return nil, e
 		}
-		return &ClaimedDelivery{Delivery: model.Delivery{DeliveryID: did, EventID: eid, Channel: channel, State: model.DeliveryLeased, Attempt: attempt + 1, LeaseToken: tok, LeaseUntil: until, NextAttemptAt: time.UnixMilli(next)}, Event: model.Event{EventID: eid, Source: source, Route: route, Severity: model.Severity(sev), Fingerprint: fp, Payload: payload, PayloadBytes: plain, ReceivedAt: time.UnixMilli(received), ExpiresAt: time.UnixMilli(expires)}, Payload: payload, PayloadJSON: plain}, nil
+		if repeatCount <= 0 {
+			repeatCount = 1
+		}
+		return &ClaimedDelivery{Delivery: model.Delivery{DeliveryID: did, EventID: eid, Channel: channel, State: model.DeliveryLeased, Attempt: attempt + 1, LeaseToken: tok, LeaseUntil: until, NextAttemptAt: time.UnixMilli(next)}, Event: model.Event{EventID: eid, Source: source, Route: route, Severity: model.Severity(sev), Fingerprint: fp, Payload: payload, PayloadBytes: plain, ReceivedAt: time.UnixMilli(received), ExpiresAt: time.UnixMilli(expires), RepeatCount: int(repeatCount)}, Payload: payload, PayloadJSON: plain}, nil
 	}
 }
 
@@ -877,8 +927,8 @@ func (s *Store) GetEventWithDeliveries(ctx context.Context, eventID string, incl
 	var ev model.Event
 	var sev string
 	var fp, enc []byte
-	var pbytes, rec, exp int64
-	err := s.db.QueryRow(`SELECT event_id,source,route,severity,fingerprint,payload_enc,payload_bytes,received_at,expires_at FROM events WHERE event_id=?`, eventID).Scan(&ev.EventID, &ev.Source, &ev.Route, &sev, &fp, &enc, &pbytes, &rec, &exp)
+	var pbytes, rec, exp, repeatCount int64
+	err := s.db.QueryRow(`SELECT event_id,source,route,severity,fingerprint,payload_enc,payload_bytes,received_at,expires_at,repeat_count FROM events WHERE event_id=?`, eventID).Scan(&ev.EventID, &ev.Source, &ev.Route, &sev, &fp, &enc, &pbytes, &rec, &exp, &repeatCount)
 	if err == sql.ErrNoRows {
 		return ev, nil, ErrNotFound
 	}
@@ -886,6 +936,10 @@ func (s *Store) GetEventWithDeliveries(ctx context.Context, eventID string, incl
 		return ev, nil, err
 	}
 	ev.Severity = model.Severity(sev)
+	if repeatCount <= 0 {
+		repeatCount = 1
+	}
+	ev.RepeatCount = int(repeatCount)
 	ev.Fingerprint = fp
 	_ = pbytes
 	ev.ReceivedAt = time.UnixMilli(rec)

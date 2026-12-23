@@ -3,8 +3,14 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"os"
@@ -71,6 +77,118 @@ func TestValidatePureEnv(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestHealthcheckDerivesHTTPURL(t *testing.T) {
+	server := http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/healthz" {
+			t.Errorf("unexpected healthcheck path %q", r.URL.Path)
+		}
+		w.WriteHeader(http.StatusOK)
+	})}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Skipf("TCP listeners unavailable: %v", err)
+	}
+	go server.Serve(listener)
+	t.Cleanup(func() {
+		server.Close()
+	})
+	previous := os.Environ()
+	os.Clearenv()
+	t.Cleanup(func() {
+		os.Clearenv()
+		for _, item := range previous {
+			parts := strings.SplitN(item, "=", 2)
+			_ = os.Setenv(parts[0], parts[1])
+		}
+	})
+	if err := os.Setenv("ALERT_RELAY_HTTP_LISTEN", listener.Addr().String()); err != nil {
+		t.Fatal(err)
+	}
+	if err := healthcheck(nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDefaultHealthcheckURLUsesYAMLServerSettings(t *testing.T) {
+	d := t.TempDir()
+	path := filepath.Join(d, "config.yaml")
+	if err := os.WriteFile(path, []byte("server:\n  http_listen: 0.0.0.0:9443\n  tls:\n    enabled: true\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	previous := os.Environ()
+	os.Clearenv()
+	t.Cleanup(func() {
+		os.Clearenv()
+		for _, item := range previous {
+			parts := strings.SplitN(item, "=", 2)
+			_ = os.Setenv(parts[0], parts[1])
+		}
+	})
+	got, tlsEnabled, err := defaultHealthcheckURL(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "https://127.0.0.1:9443/healthz" || !tlsEnabled {
+		t.Fatalf("healthcheck URL=%q tls=%v", got, tlsEnabled)
+	}
+}
+
+func TestHealthcheckDerivesHTTPSURL(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certTemplate := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "127.0.0.1"},
+		NotBefore:    time.Now().Add(-time.Minute),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, certTemplate, certTemplate, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert := tls.Certificate{
+		Certificate: [][]byte{der},
+		PrivateKey:  key,
+	}
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Skipf("TCP listeners unavailable: %v", err)
+	}
+	tlsListener := tls.NewListener(listener, &tls.Config{Certificates: []tls.Certificate{cert}})
+	server := http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/healthz" {
+			t.Errorf("unexpected healthcheck path %q", r.URL.Path)
+		}
+		w.WriteHeader(http.StatusOK)
+	})}
+	go server.Serve(tlsListener)
+	t.Cleanup(func() { server.Close() })
+	previous := os.Environ()
+	os.Clearenv()
+	t.Cleanup(func() {
+		os.Clearenv()
+		for _, item := range previous {
+			parts := strings.SplitN(item, "=", 2)
+			_ = os.Setenv(parts[0], parts[1])
+		}
+	})
+	if err := os.Setenv("ALERT_RELAY_TLS_ENABLED", "true"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Setenv("ALERT_RELAY_HTTP_LISTEN", listener.Addr().String()); err != nil {
+		t.Fatal(err)
+	}
+	if err := healthcheck(nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestRekey(t *testing.T) {
 	d := t.TempDir()
 	db := filepath.Join(d, "db.sqlite")
@@ -219,19 +337,25 @@ channels:
 			_ = resp.Body.Close()
 			break
 		}
+		select {
+		case err := <-serveErr:
+			t.Fatalf("serve exited early: %v", err)
+		default:
+		}
 		time.Sleep(25 * time.Millisecond)
 	}
 	if err != nil {
 		t.Fatal(err)
 	}
 	shutdown := func() {
+		client.CloseIdleConnections()
 		_ = syscall.Kill(os.Getpid(), syscall.SIGTERM)
 		select {
 		case err := <-serveErr:
 			if err != nil {
 				t.Errorf("serve: %v", err)
 			}
-		case <-time.After(5 * time.Second):
+		case <-time.After(10 * time.Second):
 			t.Error("daemon did not shut down")
 		}
 	}

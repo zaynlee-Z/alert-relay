@@ -242,7 +242,9 @@ func (s *Server) notify(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), 400)
 		return
 	}
-	p.Source = src.Name
+	if p.Source == "" {
+		p.Source = src.Name
+	}
 	if p.Host == "" {
 		p.Host = src.Name
 	}

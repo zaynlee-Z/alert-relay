@@ -161,6 +161,13 @@ type RouteConfig struct {
 	FieldMap FieldMap    `yaml:"field_map"`
 }
 
+type RenderConfig struct {
+	Locale string `yaml:"locale" json:"locale"`
+	Theme  string `yaml:"theme" json:"theme"`
+	Align  string `yaml:"align" json:"align"`
+	Logo   string `yaml:"logo" json:"logo"`
+}
+
 // Config is the declarative YAML configuration.
 type Config struct {
 	Server        ServerConfig             `yaml:"server"`
@@ -168,6 +175,7 @@ type Config struct {
 	Sources       []SourceConfig           `yaml:"sources"`
 	Channels      map[string]ChannelConfig `yaml:"channels"`
 	Routes        map[string]RouteConfig   `yaml:"routes"`
+	Render        RenderConfig             `yaml:"render" json:"render"`
 	StrictSecrets bool                     `yaml:"strict_secrets"`
 	Keyring       *arc.Keyring             `yaml:"-" json:"-"`
 }
@@ -178,6 +186,18 @@ type RuntimeConfig struct {
 }
 
 func (c *Config) defaults() {
+	if c.Render.Locale == "" {
+		c.Render.Locale = "zh"
+	}
+	if c.Render.Theme == "" {
+		c.Render.Theme = "clean"
+	}
+	if c.Render.Align == "" {
+		c.Render.Align = "smart"
+	}
+	if c.Render.Logo == "" {
+		c.Render.Logo = "auto"
+	}
 	if c.Server.HTTPListen == "" {
 		c.Server.HTTPListen = "127.0.0.1:8080"
 	}
@@ -298,6 +318,9 @@ func applyChannelEnvRefs(ch *ChannelConfig) error {
 			port, err := strconv.Atoi(strings.TrimSpace(value))
 			if err != nil {
 				return fmt.Errorf("channel port env %s: invalid integer %q", ch.PortEnv, value)
+			}
+			if port < 1 || port > 65535 {
+				return fmt.Errorf("channel port env %s must be between 1 and 65535", ch.PortEnv)
 			}
 			ch.Port = port
 		}
@@ -427,6 +450,21 @@ func listenHost(address string) string {
 	}
 	return strings.Trim(address, "[]")
 }
+
+// inContainer is injectable so environment-mode defaults can be tested without
+// depending on the host running the tests.
+var inContainer = func() bool {
+	if _, err := os.Stat("/.dockerenv"); err == nil {
+		return true
+	}
+	return os.Getenv("container") != ""
+}
+
+func wildcardListen(address string) bool {
+	host := listenHost(address)
+	return host == "0.0.0.0" || host == "::"
+}
+
 func privateHost(host string) bool {
 	if host == "" {
 		return false
@@ -464,6 +502,22 @@ func (c *Config) checkListen(address string) error {
 // Validate checks security policy and all cross references.
 func (c *Config) Validate() error {
 	c.defaults()
+	c.Render.Locale = strings.ToLower(strings.TrimSpace(c.Render.Locale))
+	c.Render.Theme = strings.ToLower(strings.TrimSpace(c.Render.Theme))
+	c.Render.Align = strings.ToLower(strings.TrimSpace(c.Render.Align))
+	c.Render.Logo = strings.ToLower(strings.TrimSpace(c.Render.Logo))
+	if c.Render.Locale != "zh" && c.Render.Locale != "en" {
+		return fmt.Errorf("render.locale must be zh or en, got %q", c.Render.Locale)
+	}
+	if c.Render.Theme != "clean" && c.Render.Theme != "slate" && c.Render.Theme != "minimal" {
+		return fmt.Errorf("render.theme must be clean, slate, or minimal, got %q", c.Render.Theme)
+	}
+	if c.Render.Align != "smart" && c.Render.Align != "center" && c.Render.Align != "left" {
+		return fmt.Errorf("render.align must be smart, center, or left, got %q", c.Render.Align)
+	}
+	if c.Render.Logo != "auto" && c.Render.Logo != "off" {
+		return fmt.Errorf("render.logo must be auto or off, got %q", c.Render.Logo)
+	}
 	if err := c.checkListen(c.Server.HTTPListen); err != nil {
 		return err
 	}
@@ -502,6 +556,9 @@ func (c *Config) Validate() error {
 		}
 	}
 	for name, ch := range c.Channels {
+		if ch.Port < 0 || ch.Port > 65535 {
+			return fmt.Errorf("channel %s port must be between 1 and 65535, or omitted", name)
+		}
 		switch ch.Type {
 		case "smtp":
 			if ch.TLSMode != "ssl" && ch.TLSMode != "starttls" && !ch.AllowInsecurePlaintext {
@@ -629,7 +686,14 @@ func envChannels(name string) []string {
 
 // LoadFromEnv constructs a complete runtime configuration without requiring a YAML file.
 func LoadFromEnv() (*RuntimeConfig, error) {
-	httpListen := envString("ALERT_RELAY_HTTP_LISTEN", "0.0.0.0:8080")
+	container := inContainer()
+	httpListenDefault := "127.0.0.1:8080"
+	smtpListenDefault := "127.0.0.1:2525"
+	if container {
+		httpListenDefault = "0.0.0.0:8080"
+		smtpListenDefault = "0.0.0.0:2525"
+	}
+	httpListen := envString("ALERT_RELAY_HTTP_LISTEN", httpListenDefault)
 	adminSocket := envString("ALERT_RELAY_ADMIN_SOCKET", "/data/admin.sock")
 	maxBodyBytes, err := envInt64("ALERT_RELAY_MAX_BODY_BYTES", 32768)
 	if err != nil {
@@ -639,16 +703,24 @@ func LoadFromEnv() (*RuntimeConfig, error) {
 	if err != nil {
 		return nil, err
 	}
-	allowWildcard, err := envBool("ALERT_RELAY_ALLOW_INSECURE_WILDCARD", !tlsEnabled && (listenHost(httpListen) == "0.0.0.0" || listenHost(httpListen) == "::"))
-	if err != nil {
-		return nil, err
+	smtpPasswordEnv := ""
+	for _, name := range []string{"SMTP_IN_PASSWORD", "ALERT_RELAY_SMTP_PASSWORD"} {
+		if _, ok := envValue(name); ok {
+			smtpPasswordEnv = name
+			break
+		}
 	}
-
-	_, smtpPasswordSet := envValue("SMTP_IN_PASSWORD")
-	smtpPasswordEnv := "SMTP_IN_PASSWORD"
-	if !smtpPasswordSet {
-		_, smtpPasswordSet = envValue("ALERT_RELAY_SMTP_PASSWORD")
-		smtpPasswordEnv = "ALERT_RELAY_SMTP_PASSWORD"
+	smtpPasswordFile := ""
+	for _, name := range []string{"SMTP_IN_PASSWORD_FILE", "ALERT_RELAY_SMTP_PASSWORD_FILE"} {
+		if value, ok := envValue(name); ok {
+			smtpPasswordFile = value
+			break
+		}
+	}
+	smtpPasswordSet := smtpPasswordEnv != "" || smtpPasswordFile != ""
+	smtpPasswordSourceEnv := smtpPasswordEnv
+	if smtpPasswordSourceEnv == "" {
+		smtpPasswordSourceEnv = "SMTP_IN_PASSWORD"
 	}
 	smtpCIDRs := envChannels("ALERT_RELAY_SMTP_ALLOW_NO_AUTH_CIDRS")
 	for _, cidr := range smtpCIDRs {
@@ -665,7 +737,12 @@ func LoadFromEnv() (*RuntimeConfig, error) {
 	if err != nil {
 		return nil, err
 	}
-	smtpListen := envString("ALERT_RELAY_SMTP_LISTEN", "0.0.0.0:2525")
+	smtpListen := envString("ALERT_RELAY_SMTP_LISTEN", smtpListenDefault)
+	allowWildcardDefault := !tlsEnabled && container && (wildcardListen(httpListen) || (smtpEnabled && wildcardListen(smtpListen)))
+	allowWildcard, err := envBool("ALERT_RELAY_ALLOW_INSECURE_WILDCARD", allowWildcardDefault)
+	if err != nil {
+		return nil, err
+	}
 	smtpDomain := envString("ALERT_RELAY_SMTP_DOMAIN", "alert-relay.local")
 	smtpAliases := map[string]string{}
 	if value, ok := envValue("ALERT_RELAY_SMTP_ALIASES"); ok {
@@ -704,6 +781,12 @@ func LoadFromEnv() (*RuntimeConfig, error) {
 	activeKeyID := envString("ALERT_RELAY_ACTIVE_KEY_ID", "k1")
 
 	c := Config{
+		Render: RenderConfig{
+			Locale: envString("ALERT_RELAY_LOCALE", "zh"),
+			Theme:  envString("ALERT_RELAY_THEME", "clean"),
+			Align:  envString("ALERT_RELAY_RENDER_ALIGN", "smart"),
+			Logo:   envString("ALERT_RELAY_RENDER_LOGO", "auto"),
+		},
 		Server: ServerConfig{
 			HTTPListen:            httpListen,
 			AdminSocket:           adminSocket,
@@ -741,23 +824,27 @@ func LoadFromEnv() (*RuntimeConfig, error) {
 			},
 		},
 		Sources: []SourceConfig{{
-			Name:            "generic",
-			TokenEnv:        "SOURCE_API_TOKEN",
-			TokenFile:       envString("SOURCE_API_TOKEN_FILE", ""),
-			HMACSecretEnv:   "SOURCE_HMAC_SECRET",
-			HMACSecretFile:  envString("SOURCE_HMAC_SECRET_FILE", ""),
-			AllowedRoutes:   []string{"default"},
-			DefaultRoute:    "default",
-			SMTPUsername:    envString("ALERT_RELAY_SMTP_USERNAME", "relay"),
-			SMTPPasswordEnv: smtpPasswordEnv,
-			RateLimit:       RateLimitConfig{},
-			DedupWindow:     0,
+			Name:             "generic",
+			TokenEnv:         "SOURCE_API_TOKEN",
+			TokenFile:        envString("SOURCE_API_TOKEN_FILE", ""),
+			HMACSecretEnv:    "SOURCE_HMAC_SECRET",
+			HMACSecretFile:   envString("SOURCE_HMAC_SECRET_FILE", ""),
+			AllowedRoutes:    []string{"default"},
+			DefaultRoute:     "default",
+			SMTPUsername:     envString("ALERT_RELAY_SMTP_USERNAME", "relay"),
+			SMTPPasswordEnv:  smtpPasswordSourceEnv,
+			SMTPPasswordFile: smtpPasswordFile,
+			RateLimit:        RateLimitConfig{},
+			DedupWindow:      0,
 		}},
 		Channels: map[string]ChannelConfig{},
 		Routes:   map[string]RouteConfig{},
 	}
 	c.Storage.Encryption.set = true
 	if prevID, ok := envValue("ALERT_RELAY_PREV_KEY_ID"); ok {
+		if prevID == activeKeyID {
+			return nil, fmt.Errorf("ALERT_RELAY_PREV_KEY_ID must differ from ALERT_RELAY_ACTIVE_KEY_ID")
+		}
 		prevEnv := "ALERT_RELAY_PREV_MASTER_KEY"
 		prevFile := envString("ALERT_RELAY_PREV_MASTER_KEY_FILE", "")
 		if _, envSet := envValue(prevEnv); envSet || prevFile != "" {
@@ -786,6 +873,9 @@ func LoadFromEnv() (*RuntimeConfig, error) {
 		if parseErr != nil {
 			return nil, parseErr
 		}
+		if port < 1 || port > 65535 {
+			return nil, fmt.Errorf("SMTP_PORT must be between 1 and 65535")
+		}
 		tlsMode := envString("SMTP_TLS_MODE", "")
 		if tlsMode == "" {
 			tlsMode = "starttls"
@@ -810,30 +900,36 @@ func LoadFromEnv() (*RuntimeConfig, error) {
 		if parseErr != nil {
 			return nil, parseErr
 		}
-		c.Channels["smtp"] = ChannelConfig{Type: "smtp", Host: host, Port: port, TLSMode: strings.ToLower(tlsMode), UsernameEnv: "SMTP_USERNAME", PasswordEnv: "SMTP_PASSWORD", From: from, To: to, Timeout: timeout, AllowInsecurePlaintext: allowPlaintext, InsecureSkipVerify: skipVerify}
+		c.Channels["smtp"] = ChannelConfig{Type: "smtp", Host: host, Port: port, TLSMode: strings.ToLower(tlsMode), UsernameEnv: "SMTP_USERNAME", UsernameFile: envString("SMTP_USERNAME_FILE", ""), PasswordEnv: "SMTP_PASSWORD", PasswordFile: envString("SMTP_PASSWORD_FILE", ""), From: from, To: to, Timeout: timeout, AllowInsecurePlaintext: allowPlaintext, InsecureSkipVerify: skipVerify}
 	}
-	if _, tokenOK := envValue("TELEGRAM_BOT_TOKEN"); tokenOK {
-		if _, chatOK := envValue("TELEGRAM_CHAT_ID"); chatOK {
-			allowHTTP, parseErr := envBool("TELEGRAM_ALLOW_INSECURE_HTTP", false)
-			if parseErr != nil {
-				return nil, parseErr
-			}
-			c.Channels["telegram"] = ChannelConfig{Type: "telegram", BotTokenEnv: "TELEGRAM_BOT_TOKEN", ChatIDEnv: "TELEGRAM_CHAT_ID", APIBase: envString("TELEGRAM_API_BASE", ""), AllowInsecureHTTP: allowHTTP}
+	_, tokenOK := envValue("TELEGRAM_BOT_TOKEN")
+	_, tokenFileOK := envValue("TELEGRAM_BOT_TOKEN_FILE")
+	_, chatOK := envValue("TELEGRAM_CHAT_ID")
+	_, chatFileOK := envValue("TELEGRAM_CHAT_ID_FILE")
+	if (tokenOK || tokenFileOK) && (chatOK || chatFileOK) {
+		allowHTTP, parseErr := envBool("TELEGRAM_ALLOW_INSECURE_HTTP", false)
+		if parseErr != nil {
+			return nil, parseErr
 		}
+		c.Channels["telegram"] = ChannelConfig{Type: "telegram", BotTokenEnv: "TELEGRAM_BOT_TOKEN", BotTokenFile: envString("TELEGRAM_BOT_TOKEN_FILE", ""), ChatIDEnv: "TELEGRAM_CHAT_ID", ChatIDFile: envString("TELEGRAM_CHAT_ID_FILE", ""), APIBase: envString("TELEGRAM_API_BASE", ""), AllowInsecureHTTP: allowHTTP}
 	}
-	if barkURL, ok := envValue("BARK_URL"); ok {
+	_, barkEnvOK := envValue("BARK_URL")
+	_, barkFileOK := envValue("BARK_URL_FILE")
+	if barkEnvOK || barkFileOK {
 		allowHTTP, parseErr := envBool("BARK_ALLOW_INSECURE_HTTP", false)
 		if parseErr != nil {
 			return nil, parseErr
 		}
-		c.Channels["bark"] = ChannelConfig{Type: "bark", URL: barkURL, Group: envString("BARK_GROUP", "alert-relay"), AllowInsecureHTTP: allowHTTP}
+		c.Channels["bark"] = ChannelConfig{Type: "bark", URLEnv: "BARK_URL", URLFile: envString("BARK_URL_FILE", ""), Group: envString("BARK_GROUP", "alert-relay"), AllowInsecureHTTP: allowHTTP}
 	}
-	if webhookURL, ok := envValue("WEBHOOK_URL"); ok {
+	_, webhookEnvOK := envValue("WEBHOOK_URL")
+	_, webhookFileOK := envValue("WEBHOOK_URL_FILE")
+	if webhookEnvOK || webhookFileOK {
 		allowHTTP, parseErr := envBool("WEBHOOK_ALLOW_INSECURE_HTTP", false)
 		if parseErr != nil {
 			return nil, parseErr
 		}
-		c.Channels["webhook"] = ChannelConfig{Type: "webhook", URL: webhookURL, BodyTemplate: envString("WEBHOOK_BODY_TEMPLATE", ""), AllowInsecureHTTP: allowHTTP}
+		c.Channels["webhook"] = ChannelConfig{Type: "webhook", URLEnv: "WEBHOOK_URL", URLFile: envString("WEBHOOK_URL_FILE", ""), BodyTemplate: envString("WEBHOOK_BODY_TEMPLATE", ""), AllowInsecureHTTP: allowHTTP}
 	}
 	if len(c.Channels) == 0 {
 		return nil, errors.New("at least one outbound channel must be configured via SMTP_HOST, TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID, BARK_URL, or WEBHOOK_URL")
@@ -902,7 +998,7 @@ func LoadFile(path string, strict ...bool) (*RuntimeConfig, error) {
 
 // RedactedSummary returns a JSON-safe summary without secret material.
 func (c *RuntimeConfig) RedactedSummary() map[string]any {
-	out := map[string]any{"server": map[string]any{"http_listen": c.Server.HTTPListen, "smtp_enabled": c.Server.SMTP.Enabled}, "storage": map[string]any{"db_path": c.Storage.DBPath, "encryption_enabled": c.Storage.Encryption.Enabled, "active_key_id": c.Storage.Encryption.ActiveKeyID}, "sources": []any{}, "channels": map[string]any{}, "routes": len(c.Routes)}
+	out := map[string]any{"server": map[string]any{"http_listen": c.Server.HTTPListen, "smtp_enabled": c.Server.SMTP.Enabled}, "storage": map[string]any{"db_path": c.Storage.DBPath, "encryption_enabled": c.Storage.Encryption.Enabled, "active_key_id": c.Storage.Encryption.ActiveKeyID}, "render": c.Render, "sources": []any{}, "channels": map[string]any{}, "routes": len(c.Routes)}
 	ss := out["sources"].([]any)
 	for _, s := range c.Sources {
 		ss = append(ss, map[string]any{"name": s.Name, "allowed_routes": s.AllowedRoutes, "has_token": s.HasTokenHash})

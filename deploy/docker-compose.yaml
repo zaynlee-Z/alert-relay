@@ -23,7 +23,7 @@ services:
     env_file:
       - .env
     healthcheck:
-      test: ["CMD", "/alert-relay", "healthcheck", "-url", "http://127.0.0.1:8080/healthz"]
+      test: ["CMD", "/alert-relay", "healthcheck"]
       interval: 30s
       timeout: 5s
       retries: 3

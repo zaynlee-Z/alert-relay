@@ -1,0 +1,489 @@
+package render
+
+import (
+	"fmt"
+	"html"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/zaynlee-Z/alert-relay/internal/config"
+	"github.com/zaynlee-Z/alert-relay/internal/model"
+)
+
+type Options struct{ Locale, Theme, Align, Logo string }
+
+func DefaultOptions() Options {
+	return Options{Locale: "zh", Theme: "clean", Align: "smart", Logo: "auto"}
+}
+func OptionsFromConfig(c config.RenderConfig) Options {
+	o := DefaultOptions()
+	if c.Locale != "" {
+		o.Locale = c.Locale
+	}
+	if c.Theme != "" {
+		o.Theme = c.Theme
+	}
+	if c.Align != "" {
+		o.Align = c.Align
+	}
+	if c.Logo != "" {
+		o.Logo = c.Logo
+	}
+	return o
+}
+
+type TelegramButton struct{ Text, URL, CopyText string }
+type TelegramMessage struct {
+	HTML, Plain   string
+	InlineButtons [][]TelegramButton
+}
+type BarkMessage struct{ Title, Subtitle, Body, Copy, URL, Level string }
+
+func kindLabel(v ViewModel) string {
+	switch v.Kind {
+	case KindCritical:
+		return v.Locale.Critical
+	case KindWarning:
+		return v.Locale.Warning
+	case KindResolved:
+		return v.Locale.Resolved
+	case KindVerification:
+		return v.Locale.Verification
+	default:
+		return v.Locale.Notice
+	}
+}
+func statusPrefix(v ViewModel) string { return "[" + kindLabel(v) + "] " }
+func accent(v ViewModel) string {
+	if v.Kind == KindVerification {
+		return v.Theme.Accents["verification"]
+	}
+	if c := v.Theme.Accents[string(v.Kind)]; c != "" {
+		return c
+	}
+	return v.Theme.Accents["notice"]
+}
+func repeatText(v ViewModel) string {
+	if v.RepeatCount < 2 {
+		return ""
+	}
+	n := v.RepeatCount
+	if n > 9 {
+		return "9+"
+	}
+	return fmt.Sprintf("%d", n)
+}
+func safeAction(raw string) string {
+	u, ok := safeURL(raw, true)
+	if !ok {
+		return ""
+	}
+	return u.String()
+}
+func validAction(raw string) string { return safeAction(raw) }
+
+// cleanTitle is retained for callers of the former renderer internals.
+func cleanTitle(title string, sev model.Severity) string {
+	prefix := "[INFO] "
+	if sev == model.SeverityCritical {
+		prefix = "[CRITICAL] "
+	} else if sev == model.SeverityWarning {
+		prefix = "[WARN] "
+	}
+	return prefix + cleanHeadline(title)
+}
+
+func RenderEmailWithOptions(e model.Event, opts Options) (subject, plain, body string) {
+	v := BuildViewModel(e, opts)
+	subject = statusPrefix(v) + v.Headline
+	if v.OTP != "" {
+		subject = strings.ReplaceAll(subject, v.OTP, "")
+		subject = strings.Join(strings.Fields(subject), " ")
+	}
+	if v.RepeatCount >= 2 {
+		subject += fmt.Sprintf(" (×%d)", v.RepeatCount)
+	}
+	subject = model.SanitizeHeader(subject)
+	var p strings.Builder
+	p.WriteString(statusPrefix(v) + v.Headline)
+	if v.RepeatCount >= 2 {
+		fmt.Fprintf(&p, " (×%d)", v.RepeatCount)
+	}
+	p.WriteByte('\n')
+	if v.Host != "" {
+		fmt.Fprintf(&p, "Host: %s\n", v.Host)
+	}
+	if v.Source != "" {
+		fmt.Fprintf(&p, "Source: %s\n", v.Source)
+	}
+	if v.OTP != "" {
+		fmt.Fprintf(&p, "%s: %s\n", v.Locale.OTPLabel, v.OTP)
+	}
+	if len(v.PrimaryLines) > 0 {
+		p.WriteString(strings.Join(v.PrimaryLines, " ") + "\n")
+	}
+	for _, l := range v.SecondaryLines {
+		p.WriteString(l + "\n")
+	}
+	for _, a := range v.Actions {
+		fmt.Fprintf(&p, "%s: %s\n", a.Label, a.URL)
+	}
+	p.WriteString("---\n")
+	meta := []string{}
+	if v.Host != "" {
+		meta = append(meta, v.Host)
+	}
+	if v.Time != "" {
+		meta = append(meta, v.Time)
+	}
+	meta = append(meta, v.Pills...)
+	if v.EventID != "" {
+		meta = append(meta, v.EventID)
+	}
+	p.WriteString(strings.Join(meta, " · "))
+	esc := html.EscapeString
+	t := v.Theme
+	align := "center"
+	if opts.Align == "left" || (opts.Align == "smart" && v.Layout == LayoutDigest) {
+		align = "left"
+	}
+	logo := ""
+	if opts.Logo != "off" && v.LogoURL != "" {
+		logo = fmt.Sprintf(`<img src="%s" alt="logo" style="height:22px;max-width:140px;object-fit:contain;background:#fff;border-radius:6px;padding:3px;" />`, esc(v.LogoURL))
+	}
+	otp := ""
+	pre := esc(v.Summary)
+	if v.OTP != "" {
+		pre = esc(v.OTP + " " + v.Summary)
+		otp = fmt.Sprintf(`<div class="ar-sub" style="font-size:12px;font-weight:600;margin-bottom:6px;">%s</div><div class="ar-otp" style="border:1px dashed %s;border-radius:8px;padding:12px 10px;text-align:center;font:700 30px ui-monospace,Menlo,monospace;letter-spacing:.22em;user-select:all;margin-bottom:8px;">%s</div><div class="ar-sub" style="font-size:12px;font-weight:400;margin-bottom:8px;">%s</div>`, esc(v.Locale.OTPLabel), t.Accents["verification"], esc(v.OTP), esc(v.Locale.OTPHint))
+	}
+	status := esc(kindLabel(v))
+	repeat := ""
+	if v.RepeatCount >= 2 {
+		repeat = fmt.Sprintf(`<span class="ar-repeat" title="%s" style="display:inline-block;vertical-align:top;margin:0 0 0 5px;width:15px;height:15px;padding:0;line-height:15px;font-size:9.5px;font-weight:600;font-family:'SFMono-Regular',Menlo,monospace;text-align:center;border-radius:50%%;background:#F1F5F9;color:#64748B;border:1px solid #CBD5E1;">%s</span>`, esc(v.Locale.Repeat(v.RepeatCount)), repeatText(v))
+	}
+	items := ""
+	for _, i := range v.Items {
+		itemAccent := accent(v)
+		if i.Severity == model.SeverityCritical {
+			itemAccent = t.Accents["critical"]
+		}
+		if i.Severity == model.SeverityWarning {
+			itemAccent = t.Accents["warning"]
+		}
+		if strings.EqualFold(i.Title, "recovered") {
+			itemAccent = "#16A34A"
+		}
+		label := esc(i.Title)
+		detail := esc(i.Detail)
+		if label == "" {
+			items += fmt.Sprintf(`<div class="ar-item" style="padding:8px 10px;margin:4px 0;background:%s;border-left:3px solid %s;font-size:12.5px;font-weight:400;color:#64748B;">%s</div>`, t.Item, itemAccent, detail)
+		} else {
+			items += fmt.Sprintf(`<div class="ar-item" style="padding:8px 10px;margin:4px 0;background:%s;border-left:3px solid %s;"><b style="font-size:15px;">%s</b><div style="font-size:12.5px;font-weight:400;color:#64748B;">%s</div></div>`, t.Item, itemAccent, label, detail)
+		}
+	}
+	buttons := ""
+	for i, a := range v.Actions {
+		cls := "ar-btn-primary"
+		bg := t.Primary
+		color := t.PrimaryInk
+		border := "none"
+		if i > 0 {
+			cls = "ar-btn-sec"
+			bg = t.Secondary
+			color = t.SecondaryInk
+			border = "1px solid " + t.SecondaryBorder
+		}
+		buttons += fmt.Sprintf(`<a class="%s" href="%s" style="display:inline-block;padding:10px 16px;border-radius:%s;background:%s;color:%s;border:%s;text-decoration:none;font-weight:600;margin:4px;">%s</a>`, cls, esc(a.URL), t.RadiusButton, bg, color, border, esc(a.Label))
+	}
+	pills := ""
+	for _, x := range v.Pills {
+		pills += fmt.Sprintf(`<span class="ar-pill" style="display:inline-block;background:%s;color:%s;border-radius:10px;padding:2px 7px;margin:3px;font-size:11px;">%s</span>`, t.FooterPill, t.FooterPillInk, esc(x))
+	}
+	primaryHTML := ""
+	for _, line := range v.PrimaryLines {
+		lineHTML := esc(line)
+		if len(v.Host) >= 3 {
+			chip := `<span class="ar-chip" style="display:inline-block;padding:2px 6px;border-radius:6px;background:` + t.Chip + `;border:1px solid ` + t.ChipBorder + `;color:` + t.ChipInk + `;font-size:12px;font-weight:600;">` + esc(v.Host) + `</span>`
+			if replaced, ok := standaloneHostChip(line, v.Host, chip); ok {
+				lineHTML = replaced
+			}
+		}
+		primaryHTML += lineHTML + " "
+	}
+	subHTML := ""
+	if sec := strings.TrimSpace(strings.Join(v.SecondaryLines, " · ")); sec != "" {
+		subHTML = `<div class="ar-sub" style="margin-top:10px;font-size:12.5px;font-weight:400;color:#64748B;">` + esc(sec) + `</div>`
+	}
+	buttonWrap := ""
+	if buttons != "" {
+		buttonWrap = `<table role="presentation" align="center" cellspacing="0" cellpadding="0" style="margin:18px auto 0;"><tr><td align="center">` + buttons + `</td></tr></table>`
+	}
+	body = fmt.Sprintf(`<!doctype html><html><head><meta name="color-scheme" content="light dark"><style>@media (prefers-color-scheme:dark){.ar-canvas{background:%s!important}.ar-card{background:%s!important;border-color:%s!important}.ar-inner{background:%s!important;border-color:%s!important}.ar-footer{background:%s!important;border-color:%s!important;color:%s!important}.ar-title,.ar-body{color:#F8FAFC!important}.ar-sub{color:#94A3B8!important}.ar-chip,.ar-subchip{background:#1E2738!important;color:#E2E8F0!important}.ar-btn-primary{background:%s!important;color:%s!important}.ar-btn-sec{background:%s!important;border-color:%s!important;color:%s!important}.ar-otp{background:#18202E!important}.ar-item{background:#18202E!important}.ar-repeat{background:#1E2738!important;color:#CBD5E1!important;border-color:#475569!important}}</style></head><body class="ar-canvas" style="margin:0;padding:24px 12px;background:%s;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Arial,sans-serif;color:#111827;"><div style="display:none!important;max-height:0;overflow:hidden;opacity:0;">%s</div><table role="presentation" width="100%%" cellspacing="0" cellpadding="0"><tr><td align="center"><table class="ar-card" role="presentation" width="100%%" cellspacing="0" cellpadding="0" style="max-width:540px;background:%s;border:1px solid %s;border-radius:%s;overflow:hidden;"><tr><td style="height:4px;background:%s;"></td></tr><tr><td style="padding:10px 18px 0;text-align:right;"><span style="font-size:11px;padding:2px 8px;border-radius:10px;background:%s;color:%s;"><span style="display:inline-block;width:5px;height:5px;border-radius:50%%;background:%s;margin-right:4px;"></span>%s</span></td></tr><tr><td style="padding:8px 20px 12px;text-align:center;">%s<h1 class="ar-title" style="font-size:%s;font-weight:700;margin:8px 0 0;color:#111827;">%s %s</h1></td></tr><tr><td style="padding:0 14px 14px;"><table class="ar-inner" role="presentation" width="100%%" cellspacing="0" cellpadding="0" style="background:%s;border:1px solid %s;border-radius:%s;overflow:hidden;"><tr><td class="ar-body" style="padding:22px 22px 20px;text-align:%s;font-size:15.5px;font-weight:600;color:#111827;">%s%s%s%s%s</td></tr><tr><td class="ar-footer" style="padding:10px 14px;text-align:center;border-top:1px solid %s;background:%s;color:%s;font-size:11.5px;">%s<div>%s</div></td></tr></table></td></tr></table></td></tr></table></body></html>`, t.DarkCanvas, t.DarkCard, t.DarkCardBorder, t.DarkInner, t.DarkInnerBorder, t.DarkFooter, t.DarkFooterBorder, t.DarkFooterText, t.DarkPrimary, t.DarkPrimaryInk, t.DarkSecondary, t.DarkSecondaryBorder, t.DarkSecondaryInk, t.Canvas, pre, t.Card, t.CardBorder, t.RadiusCard, accent(v), t.Subchip, t.ChipInk, accent(v), status, logo, map[bool]string{true: "20px", false: "21px"}[opts.Locale == "en"], esc(v.Headline), repeat, t.Inner, t.InnerBorder, t.RadiusInner, align, otp, primaryHTML, items, subHTML, buttonWrap, t.FooterBorder, t.Footer, t.FooterText, esc(strings.Join(meta, " · ")), pills)
+	return subject, p.String(), body
+}
+
+func standaloneHostChip(line, host, chip string) (string, bool) {
+	lowerLine, lowerHost := strings.ToLower(line), strings.ToLower(host)
+	for offset := 0; ; {
+		i := strings.Index(lowerLine[offset:], lowerHost)
+		if i < 0 {
+			return "", false
+		}
+		i += offset
+		end := i + len(host)
+		beforeOK := i == 0
+		if !beforeOK {
+			before, _ := utf8.DecodeLastRuneInString(line[:i])
+			beforeOK = !unicode.IsLetter(before) && !unicode.IsDigit(before)
+		}
+		afterOK := end == len(line)
+		if !afterOK {
+			after, _ := utf8.DecodeRuneInString(line[end:])
+			afterOK = !unicode.IsLetter(after) && !unicode.IsDigit(after)
+		}
+		if beforeOK && afterOK {
+			return html.EscapeString(line[:i]) + chip + html.EscapeString(line[end:]), true
+		}
+		offset = i + len(host)
+	}
+}
+
+func RenderEmail(e model.Event) (string, string, string) {
+	return RenderEmailWithOptions(e, DefaultOptions())
+}
+func RenderTelegram(e model.Event, opts Options) TelegramMessage {
+	v := BuildViewModel(e, opts)
+	icon := "🔵"
+	if v.Kind == KindCritical {
+		icon = "🔴"
+	} else if v.Kind == KindWarning {
+		icon = "🟠"
+	} else if v.Kind == KindResolved {
+		icon = "🟢"
+	} else if v.Kind == KindVerification {
+		icon = "🔑"
+	}
+	head := icon + " <b>" + html.EscapeString(kindLabel(v)) + " · " + html.EscapeString(v.Headline) + "</b>"
+	if v.RepeatCount >= 2 {
+		head += fmt.Sprintf(" · ×%d", v.RepeatCount)
+	}
+	lines := []string{head}
+	if v.OTP != "" {
+		lines = append(lines, "<b>"+html.EscapeString(v.Locale.OTPLabel)+"</b>  <code>"+html.EscapeString(v.OTP)+"</code>")
+	} else {
+		lines = append(lines, html.EscapeString(v.Summary))
+	}
+	for _, i := range v.Items {
+		lines = append(lines, "• "+html.EscapeString(strings.TrimSpace(i.Title+" "+i.Detail)))
+	}
+	meta := []string{}
+	if v.Host != "" {
+		meta = append(meta, html.EscapeString(v.Host))
+	}
+	if v.Time != "" {
+		meta = append(meta, html.EscapeString(v.Time))
+	}
+	for _, p := range v.Pills {
+		meta = append(meta, html.EscapeString(p))
+	}
+	if v.EventID != "" {
+		meta = append(meta, "<code>"+html.EscapeString(v.EventID)+"</code>")
+	}
+	lines = append(lines, "<blockquote>"+strings.Join(meta, " · ")+"</blockquote>")
+	out := truncateTelegramHTML(strings.Join(lines, "\n"), 3950)
+	plain := stripMarkup(out)
+	buttons := [][]TelegramButton{}
+	if v.OTP != "" {
+		sep := ":"
+		if opts.Locale == "" || strings.EqualFold(opts.Locale, "zh") {
+			sep = "："
+		}
+		buttons = append(buttons, []TelegramButton{{Text: fmt.Sprintf("📋 %s%s%s", v.Locale.CopyButtonPrefix, sep, v.OTP), CopyText: v.OTP}})
+	}
+	if len(v.Actions) > 0 {
+		row := []TelegramButton{}
+		for _, a := range v.Actions {
+			row = append(row, TelegramButton{Text: a.Label, URL: a.URL})
+			if len(row) == 2 {
+				break
+			}
+		}
+		buttons = append(buttons, row)
+	}
+	return TelegramMessage{HTML: out, Plain: plain, InlineButtons: buttons}
+}
+func RenderTelegramHTML(e model.Event) string { return RenderTelegram(e, DefaultOptions()).HTML }
+func RenderBarkWithOptions(e model.Event, opts Options) BarkMessage {
+	v := BuildViewModel(e, opts)
+	title := v.Headline
+	if v.RepeatCount >= 2 {
+		title += fmt.Sprintf(" (×%d)", v.RepeatCount)
+	}
+	icon := "🔵"
+	if v.Kind == KindCritical {
+		icon = "🔴"
+	} else if v.Kind == KindWarning {
+		icon = "🟠"
+	} else if v.Kind == KindResolved {
+		icon = "🟢"
+	}
+	body := []string{}
+	if v.OTP != "" {
+		body = append(body, v.Locale.OTPLabel+": "+v.OTP)
+	}
+	body = append(body, v.Summary)
+	body = append(body, v.SecondaryLines...)
+	level := "passive"
+	sev := e.Severity
+	if sev == "" {
+		sev = e.Payload.Severity
+	}
+	switch sev {
+	case model.SeverityCritical:
+		level = "timeSensitive"
+	case model.SeverityWarning:
+		level = "active"
+	}
+	if v.OTP != "" && sev == model.SeverityInfo {
+		level = "active"
+	}
+	b := BarkMessage{Title: icon + " " + title, Subtitle: kindLabel(v) + " · " + strings.Trim(strings.Join([]string{v.Host, v.Source}, " · "), " ·"), Body: truncateRunes(strings.Join(body, "\n"), 1500), Level: level}
+	if v.OTP != "" {
+		b.Copy = v.OTP
+	} else if len(v.Actions) > 0 {
+		b.URL = v.Actions[0].URL
+	}
+	return b
+}
+func RenderBark(e model.Event) (string, string) {
+	b := RenderBarkWithOptions(e, DefaultOptions())
+	v := BuildViewModel(e, DefaultOptions())
+	prefix := "[INFO] "
+	if v.Kind == KindCritical {
+		prefix = "[CRITICAL] "
+	} else if v.Kind == KindWarning {
+		prefix = "[WARN] "
+	} else if v.Kind == KindResolved {
+		prefix = "[RESOLVED] "
+	}
+	return prefix + v.Headline, b.Body
+}
+
+func stripMarkup(s string) string {
+	out := ""
+	in := false
+	for _, r := range s {
+		if r == '<' {
+			in = true
+			continue
+		}
+		if r == '>' {
+			in = false
+			continue
+		}
+		if !in {
+			out += string(r)
+		}
+	}
+	return html.UnescapeString(out)
+}
+func truncateRunes(s string, n int) string {
+	r := []rune(s)
+	if len(r) > n {
+		return string(r[:n])
+	}
+	return s
+}
+func truncateTelegramHTML(s string, n int) string {
+	if utf8.RuneCountInString(s) <= n {
+		return s
+	}
+	r := []rune(s)
+	for cut := n; cut > 0; cut-- {
+		candidate := string(r[:cut])
+		if j := strings.LastIndex(candidate, "<"); j > strings.LastIndex(candidate, ">") {
+			candidate = candidate[:j]
+		}
+		stack := []string{}
+		for i := 0; i < len(candidate); {
+			lt := strings.IndexByte(candidate[i:], '<')
+			if lt < 0 {
+				break
+			}
+			lt += i
+			j := strings.IndexByte(candidate[lt:], '>')
+			if j < 0 {
+				candidate = candidate[:lt]
+				break
+			}
+			j += lt
+			tag := strings.TrimSpace(candidate[lt+1 : j])
+			if strings.HasPrefix(tag, "/") {
+				name := strings.TrimSpace(strings.TrimPrefix(tag, "/"))
+				if len(stack) > 0 && stack[len(stack)-1] == name {
+					stack = stack[:len(stack)-1]
+				}
+			} else if !strings.HasSuffix(tag, "/") {
+				name := tag
+				if k := strings.IndexAny(name, " \t"); k >= 0 {
+					name = name[:k]
+				}
+				if name == "b" || name == "i" || name == "code" || name == "a" || name == "blockquote" {
+					stack = append(stack, name)
+				}
+			}
+			i = j + 1
+		}
+		closeLen := 0
+		for i := len(stack) - 1; i >= 0; i-- {
+			closeLen += len([]rune("</" + stack[i] + ">"))
+		}
+		if utf8.RuneCountInString(candidate)+closeLen <= n {
+			for i := len(stack) - 1; i >= 0; i-- {
+				candidate += "</" + stack[i] + ">"
+			}
+			return candidate
+		}
+	}
+	return ""
+}
+
+func severityInfo(p ParsedContent) (model.Severity, string, string, string, string, string) {
+	sev := p.Severity
+	if sev == "" {
+		sev = model.SeverityWarning
+	}
+	resolved := len(p.Items) > 0
+	for _, i := range p.Items {
+		if !strings.EqualFold(i.Title, "Recovered") {
+			resolved = false
+		}
+	}
+	if resolved {
+		return model.SeverityInfo, "#16A34A", "#ECFDF5", "#15803D", "RESOLVED", "#A7F3D0"
+	}
+	for _, i := range p.Items {
+		if i.Severity == model.SeverityCritical {
+			sev = model.SeverityCritical
+		}
+		if i.Severity == model.SeverityWarning && sev != model.SeverityCritical {
+			sev = model.SeverityWarning
+		}
+	}
+	switch sev {
+	case model.SeverityCritical:
+		return sev, "#DC2626", "#FEF2F2", "#B91C1C", "CRITICAL", "#FECACA"
+	case model.SeverityWarning:
+		return sev, "#D97706", "#FFFBEB", "#B45309", "WARNING", "#FDE68A"
+	default:
+		return sev, "#2563EB", "#EFF6FF", "#1D4ED8", "INFO", "#BFDBFE"
+	}
+}
+func min(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}

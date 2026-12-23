@@ -82,12 +82,29 @@ func NormalizeGenericJSON(raw []byte, fm config.FieldMap) (model.Payload, string
 		host = cleanString(v)
 	}
 	tags := stringSlice(get(fm.Tags, "tags", "keys"))
+	htmlBody := stringValue(get("html"))
+	actionURL := cleanString(get("action_url"))
+	actionLabel := cleanString(get("action_label"))
+	var fields []model.Field
+	if rawFields := get("fields"); rawFields != nil {
+		if arr, ok := rawFields.([]any); ok {
+			for _, item := range arr {
+				if m, ok := item.(map[string]any); ok {
+					label, value := cleanString(m["label"]), cleanString(m["value"])
+					if label != "" && value != "" {
+						mono, _ := m["monospace"].(bool)
+						fields = append(fields, model.Field{Label: label, Value: value, Monospace: mono})
+					}
+				}
+			}
+		}
+	}
 	ts := parseTime(get(fm.Timestamp, "timestamp", "time"))
 	dedup := cleanString(get(fm.DedupKey, "dedup_key", "fingerprint"))
 	if title == "" && body == "" {
 		return model.Payload{}, "", errors.New("title or body is required")
 	}
-	return model.Payload{Title: model.SanitizeHeader(title), Body: body, Severity: sev, Source: source, Host: model.SanitizeHeader(host), Tags: tags, Timestamp: ts, Meta: map[string]string{}}, dedup, nil
+	return model.Payload{Title: model.SanitizeHeader(title), Body: body, Severity: sev, Source: source, Host: model.SanitizeHeader(host), Tags: tags, Timestamp: ts, Meta: map[string]string{}, HTML: htmlBody, Fields: fields, ActionURL: actionURL, ActionLabel: actionLabel}, dedup, nil
 }
 
 func lookup(root any, path string) (any, bool) {
