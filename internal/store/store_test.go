@@ -123,3 +123,37 @@ func TestStorageBudgetAndPrune(t *testing.T) {
 		t.Fatal("prune retained expired orphan event")
 	}
 }
+
+func TestClaimExpiredPersistsDeadAndRetryDoesNotInterruptActiveLease(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "queue.db"), nil, int64(1<<20))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	res, err := s.Enqueue(context.Background(), EnqueueInput{Source: "s", Route: "r", ExpiresAt: time.Now().Add(-time.Second), Fingerprint: []byte("expired"), Payload: model.Payload{Body: "x"}, Channels: []string{"c"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.ClaimNext(context.Background(), "c", time.Second); err != nil || got != nil {
+		t.Fatalf("expired claim=%v err=%v", got, err)
+	}
+	var state string
+	if err := s.RawDB().QueryRow(`SELECT state FROM deliveries WHERE event_id=?`, res.EventID).Scan(&state); err != nil {
+		t.Fatal(err)
+	}
+	if state != "dead" {
+		t.Fatalf("expired delivery state %q", state)
+	}
+
+	res, err = s.Enqueue(context.Background(), EnqueueInput{Source: "s", Route: "r", Fingerprint: []byte("live"), Payload: model.Payload{Body: "x"}, Channels: []string{"c"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cl, err := s.ClaimNext(context.Background(), "c", time.Minute)
+	if err != nil || cl == nil {
+		t.Fatalf("live claim=%v err=%v", cl, err)
+	}
+	if err := s.RetryDelivery(context.Background(), cl.Delivery.DeliveryID); err != ErrNotFound {
+		t.Fatalf("active lease retry=%v", err)
+	}
+}

@@ -136,6 +136,9 @@ func RedactText(s string) string {
 	return secretRE.ReplaceAllString(s, `${1}[REDACTED]`)
 }
 
+// RedactSecrets is the error/logging form of RedactText.
+func RedactSecrets(s string) string { return RedactText(s) }
+
 // SanitizeHeader strips CR, LF, NUL, and ASCII control characters.
 func SanitizeHeader(s string) string {
 	var b strings.Builder

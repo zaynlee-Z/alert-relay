@@ -26,11 +26,13 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 type Server struct {
 	Cfg     *config.RuntimeConfig
+	current atomic.Pointer[config.RuntimeConfig]
 	Store   *store.Store
 	Limiter *policy.RateLimiter
 	Wake    func(string)
@@ -58,7 +60,29 @@ func NewServer(cfg *config.RuntimeConfig, st *store.Store, args ...interface{}) 
 	if lim == nil {
 		lim = policy.NewRateLimiter()
 	}
-	return &Server{Cfg: cfg, Store: st, Limiter: lim, Wake: wake}
+	s := &Server{Cfg: cfg, Store: st, Limiter: lim, Wake: wake}
+	s.current.Store(cfg)
+	return s
+}
+func (s *Server) SetConfig(cfg *config.RuntimeConfig) {
+	s.current.Store(cfg)
+	s.Cfg = cfg
+	s.mu.Lock()
+	maxRecipients := cfg.Server.SMTP.MaxRecipients
+	if maxRecipients <= 0 {
+		maxRecipients = 10
+	}
+	for _, srv := range s.servers {
+		srv.Domain = cfg.Server.SMTP.Domain
+		srv.MaxRecipients = maxRecipients
+	}
+	s.mu.Unlock()
+}
+func (s *Server) currentCfg() *config.RuntimeConfig {
+	if cfg := s.current.Load(); cfg != nil {
+		return cfg
+	}
+	return s.Cfg
 }
 func (s *Server) Backend() smtp.Backend {
 	return smtp.BackendFunc(func(c *smtp.Conn) (smtp.Session, error) { return newSession(s, c), nil })
@@ -72,9 +96,9 @@ func (s *Server) Start() error {
 	}
 
 	var tlsCfg *tls.Config
-	if s.Cfg.Server.TLS.Enabled || s.Cfg.Server.SMTP.ImplicitTLSListen != "" {
+	if s.currentCfg().Server.TLS.Enabled || s.currentCfg().Server.SMTP.ImplicitTLSListen != "" {
 		var err error
-		tlsCfg, err = tlsConfig(s.Cfg.Server.TLS)
+		tlsCfg, err = tlsConfig(s.currentCfg().Server.TLS)
 		if err != nil {
 			return err
 		}
@@ -101,17 +125,20 @@ func (s *Server) Start() error {
 		}
 		srv := smtp.NewServer(backend)
 		srv.Addr = addr
-		srv.Domain = s.Cfg.Server.SMTP.Domain
+		srv.Domain = s.currentCfg().Server.SMTP.Domain
 		srv.TLSConfig = tlsCfg
-		srv.MaxRecipients = s.Cfg.Server.SMTP.MaxRecipients
+		srv.MaxRecipients = s.currentCfg().Server.SMTP.MaxRecipients
+		if srv.MaxRecipients <= 0 {
+			srv.MaxRecipients = 10
+		}
 		srv.ReadTimeout, srv.WriteTimeout = 15*time.Second, 15*time.Second
 		servers = append(servers, srv)
 		listeners = append(listeners, l)
 		return nil
 	}
 
-	plainAddr := s.Cfg.Server.SMTP.Listen
-	if plainAddr == "" && s.Cfg.Server.SMTP.ImplicitTLSListen == "" {
+	plainAddr := s.currentCfg().Server.SMTP.Listen
+	if plainAddr == "" && s.currentCfg().Server.SMTP.ImplicitTLSListen == "" {
 		plainAddr = ":smtp"
 	}
 	if plainAddr != "" {
@@ -120,7 +147,7 @@ func (s *Server) Start() error {
 			return err
 		}
 	}
-	if implicitAddr := s.Cfg.Server.SMTP.ImplicitTLSListen; implicitAddr != "" {
+	if implicitAddr := s.currentCfg().Server.SMTP.ImplicitTLSListen; implicitAddr != "" {
 		if err := addServer(implicitAddr, true); err != nil {
 			closeListeners()
 			return err
@@ -201,7 +228,7 @@ func newSession(s *Server, c *smtp.Conn) *session {
 }
 func (x *session) AuthMechanisms() []string { return []string{"PLAIN", "LOGIN"} }
 func (x *session) Auth(mech string) (sasl.Server, error) {
-	if !x.s.Cfg.Server.SMTP.RequireAuth {
+	if !x.s.currentCfg().Server.SMTP.RequireAuth {
 		return nil, smtp.ErrAuthUnsupported
 	}
 	if strings.EqualFold(mech, "PLAIN") {
@@ -213,8 +240,9 @@ func (x *session) Auth(mech string) (sasl.Server, error) {
 	return nil, smtp.ErrAuthUnknownMechanism
 }
 func (x *session) auth(user, pass string) error {
-	for i := range x.s.Cfg.Sources {
-		src := &x.s.Cfg.Sources[i]
+	cfg := x.s.currentCfg()
+	for i := range cfg.Sources {
+		src := &cfg.Sources[i]
 		if src.SMTPUsername == user && passwordMatches(pass, src) {
 			x.src = src
 			x.authed = true
@@ -265,7 +293,7 @@ func (x *session) Reset() {
 }
 func (x *session) Logout() error { return nil }
 func (x *session) Mail(from string, opts *smtp.MailOptions) error {
-	if x.s.Cfg.Server.SMTP.RequireAuth && !x.authed {
+	if x.s.currentCfg().Server.SMTP.RequireAuth && !x.authed {
 		return smtp.ErrAuthRequired
 	}
 	if x.src == nil {
@@ -277,15 +305,16 @@ func (x *session) Mail(from string, opts *smtp.MailOptions) error {
 	return nil
 }
 func (x *session) localSource() *config.SourceConfig {
+	cfg := x.s.currentCfg()
 	var ip net.IP
 	if x.c != nil && x.c.Conn() != nil {
 		ip = remoteIP(x.c.Conn().RemoteAddr())
 	}
-	for i := range x.s.Cfg.Sources {
-		if x.s.Cfg.Sources[i].Name == "smtp-local" || x.s.Cfg.Sources[i].Name == "anonymous-local" {
-			for _, raw := range x.s.Cfg.Server.SMTP.AllowNoAuthCIDRs {
+	for i := range cfg.Sources {
+		if cfg.Sources[i].Name == "smtp-local" || cfg.Sources[i].Name == "anonymous-local" {
+			for _, raw := range cfg.Server.SMTP.AllowNoAuthCIDRs {
 				if _, n, e := net.ParseCIDR(raw); e == nil && n.Contains(ip) {
-					return &x.s.Cfg.Sources[i]
+					return &cfg.Sources[i]
 				}
 			}
 		}
@@ -297,10 +326,14 @@ func (x *session) Rcpt(to string, opts *smtp.RcptOptions) error {
 		return smtp.ErrAuthRequired
 	}
 	addr := strings.ToLower(strings.Trim(strings.TrimSpace(to), "<>"))
-	if len(x.recipients) >= 10 {
+	maxRecipients := x.s.currentCfg().Server.SMTP.MaxRecipients
+	if maxRecipients <= 0 {
+		maxRecipients = 10
+	}
+	if len(x.recipients) >= maxRecipients {
 		return &smtp.SMTPError{Code: 452, EnhancedCode: smtp.EnhancedCode{4, 5, 3}, Message: "Too many recipients"}
 	}
-	if route, ok := x.s.Cfg.Server.SMTP.AliasRoutes[addr]; ok {
+	if route, ok := x.s.currentCfg().Server.SMTP.AliasRoutes[addr]; ok {
 		if !x.routeAllowed(route) {
 			return &smtp.SMTPError{Code: 550, EnhancedCode: smtp.EnhancedCode{5, 7, 1}, Message: "Relaying denied"}
 		}
@@ -309,7 +342,7 @@ func (x *session) Rcpt(to string, opts *smtp.RcptOptions) error {
 		return nil
 	}
 	parts := strings.Split(addr, "@")
-	if len(parts) == 2 && strings.EqualFold(parts[1], x.s.Cfg.Server.SMTP.Domain) && x.routeAllowed(parts[0]) {
+	if len(parts) == 2 && strings.EqualFold(parts[1], x.s.currentCfg().Server.SMTP.Domain) && x.routeAllowed(parts[0]) {
 		x.routes[parts[0]] = true
 		x.recipients = append(x.recipients, addr)
 		return nil
@@ -320,7 +353,7 @@ func (x *session) routeAllowed(route string) bool {
 	if x.src == nil {
 		return false
 	}
-	if _, ok := x.s.Cfg.Routes[route]; !ok {
+	if _, ok := x.s.currentCfg().Routes[route]; !ok {
 		return false
 	}
 	if len(x.src.AllowedRoutes) == 0 {
@@ -337,7 +370,7 @@ func (x *session) Data(r io.Reader) error {
 	if len(x.routes) == 0 {
 		return &smtp.SMTPError{Code: 554, EnhancedCode: smtp.EnhancedCode{5, 5, 1}, Message: "No valid recipients"}
 	}
-	max := x.s.Cfg.Server.SMTP.MaxMessageBytes
+	max := x.s.currentCfg().Server.SMTP.MaxMessageBytes
 	if max <= 0 {
 		max = 262144
 	}
@@ -354,29 +387,35 @@ func (x *session) Data(r io.Reader) error {
 	}
 	subject, _ := new(mime.WordDecoder).DecodeHeader(msg.Header.Get("Subject"))
 	subject = model.SanitizeHeader(subject)
-	body := ExtractSafeText(raw, x.s.Cfg.Server.SMTP.MaxBodyBytes, 5, 10)
+	body := ExtractSafeText(raw, x.s.currentCfg().Server.SMTP.MaxBodyBytes, 5, 10)
 	if !x.s.allowRate(x.src) {
 		return &smtp.SMTPError{Code: 450, EnhancedCode: smtp.EnhancedCode{4, 2, 9}, Message: "Rate limited"}
 	}
+	inputs := make([]store.EnqueueInput, 0, len(x.routes))
+	channelsToWake := make(map[string]struct{})
 	for route := range x.routes {
 		p := model.Payload{Title: subject, Body: body, Severity: model.SeverityWarning, Source: x.src.Name}
-		chs, er := router.Resolve(x.s.Cfg, route, p.Severity)
+		chs, er := router.Resolve(x.s.currentCfg(), route, p.Severity)
 		if er != nil {
 			return &smtp.SMTPError{Code: 451, Message: er.Error()}
 		}
 		fp := policy.Fingerprint(x.src.Name, route, p.Severity, p.Title, p.Body)
 		pj, _ := json.Marshal(p)
-		_, er = x.s.Store.Enqueue(context.Background(), store.EnqueueInput{Source: x.src.Name, Route: route, Severity: p.Severity, Fingerprint: fp, Payload: p, PayloadJSON: pj, ExpiresAt: time.Now().Add(x.s.Cfg.Storage.EventTTL), Channels: chs})
-		if er != nil {
-			if er == store.ErrStorageFull {
-				return &smtp.SMTPError{Code: 452, Message: "Insufficient storage"}
-			}
-			return &smtp.SMTPError{Code: 451, Message: "Temporary database failure"}
+		inputs = append(inputs, store.EnqueueInput{Source: x.src.Name, Route: route, Severity: p.Severity, Fingerprint: fp, Payload: p, PayloadJSON: pj, ExpiresAt: time.Now().Add(x.s.currentCfg().Storage.EventTTL), Channels: chs})
+		for _, ch := range chs {
+			channelsToWake[ch] = struct{}{}
 		}
-		if x.s.Wake != nil {
-			for _, ch := range chs {
-				x.s.Wake(ch)
-			}
+	}
+	_, e = x.s.Store.EnqueueBatch(context.Background(), inputs)
+	if e != nil {
+		if e == store.ErrStorageFull {
+			return &smtp.SMTPError{Code: 452, Message: "Insufficient storage"}
+		}
+		return &smtp.SMTPError{Code: 451, Message: "Temporary database failure"}
+	}
+	if x.s.Wake != nil {
+		for ch := range channelsToWake {
+			x.s.Wake(ch)
 		}
 	}
 	return nil

@@ -59,3 +59,25 @@ func TestSMTPHelpers(t *testing.T){
  e:=classifySMTP(&smtp.SMTPError{Code:550,Message:"x"}); var se *SendError; if !errors.As(e,&se)||se.Kind!=policy.ErrPermanent {t.Fatal(e)}
  e=classifySMTP(&smtp.SMTPError{Code:450,Message:"x"}); if !errors.As(e,&se)||se.Kind!=policy.ErrTransient {t.Fatal(e)}
 }
+
+func TestChannelErrorRedaction(t *testing.T) {
+ rt := rtFunc(func(r *http.Request) (*http.Response,error) {
+  return nil, &url.Error{Op:"Post", URL:r.URL.String(), Err:errors.New("connection failed")}
+ })
+ for _, sender := range []Sender{
+  NewTelegramSender("tg", config.ChannelConfig{APIBase:"https://api.example/botSECRET/send", BotToken:"SECRET"}),
+  NewBarkSender("bark", config.ChannelConfig{URL:"https://api.example/DEVICE-SECRET"}),
+ } {
+  switch x := sender.(type) {
+  case *TelegramSender: x.Client = &http.Client{Transport:rt}
+  case *BarkSender: x.Client = &http.Client{Transport:rt}
+  }
+  _, err := sender.Send(context.Background(), event(), model.Delivery{})
+  if err == nil || strings.Contains(err.Error(), "SECRET") || strings.Contains(err.Error(), "DEVICE-SECRET") { t.Fatalf("secret leaked in %v", err) }
+ }
+}
+
+func TestWebhookRedirectDowngrade(t *testing.T) {
+ w := NewWebhookSender("w", config.ChannelConfig{})
+ if err := w.Client.CheckRedirect(&http.Request{URL:&url.URL{Scheme:"http",Host:"good"}}, []*http.Request{{URL:&url.URL{Scheme:"https",Host:"good"}}}); err != http.ErrUseLastResponse { t.Fatal("scheme downgrade not blocked") }
+}

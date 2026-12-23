@@ -25,6 +25,7 @@ type Pool struct {
 	runCtx   context.Context
 	wg       sync.WaitGroup
 	stopped  bool
+	stopDone chan struct{}
 	rng      *rand.Rand
 }
 
@@ -282,14 +283,24 @@ func (p *Pool) Reload(newCfg *config.RuntimeConfig) error {
 func (p *Pool) Stop(ctx context.Context) error {
 	p.mu.Lock()
 	if p.cancel == nil {
+		done := p.stopDone
 		p.mu.Unlock()
-		return nil
+		if done == nil {
+			return nil
+		}
+		select {
+		case <-done:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 	cancel := p.cancel
 	p.cancel = nil
+	done := make(chan struct{})
+	p.stopDone = done
 	p.mu.Unlock()
 	cancel()
-	done := make(chan struct{})
 	go func() { p.wg.Wait(); close(done) }()
 	select {
 	case <-done:

@@ -101,6 +101,9 @@ func Open(path string, args ...interface{}) (*Store, error) {
 	if path == "" {
 		return nil, errors.New("database path required")
 	}
+	if st, err := os.Lstat(path); err == nil && st.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("database path %s is a symlink", path)
+	}
 	if max <= 0 {
 		max = 4 << 20
 	}
@@ -148,7 +151,20 @@ func (s *Store) bytesUsed() (int64, error) {
 	if err := s.db.QueryRow("PRAGMA page_size").Scan(&sz); err != nil {
 		return 0, err
 	}
-	return p * sz, nil
+	total := p * sz
+	for _, suffix := range []string{"-wal", "-shm"} {
+		if st, err := os.Stat(s.path + suffix); err == nil {
+			total += st.Size()
+		} else if !os.IsNotExist(err) {
+			return 0, err
+		}
+	}
+	return total, nil
+}
+func (s *Store) SetCipher(cipher *arc.Cipher) {
+	s.cipherMu.Lock()
+	s.cipher = cipher
+	s.cipherMu.Unlock()
 }
 func (s *Store) crypt(plain []byte, aad string) ([]byte, error) {
 	s.cipherMu.RLock()
@@ -200,7 +216,12 @@ func (s *Store) Enqueue(ctx context.Context, in EnqueueInput) (res EnqueueResult
 	if e != nil {
 		return res, e
 	}
-	if used >= s.maxDBBytes {
+	projected := int64(len(in.PayloadJSON) + len(in.Channels)*4096 + 1024)
+	if used+projected > s.maxDBBytes {
+		_, _ = s.db.Exec("PRAGMA wal_checkpoint(PASSIVE)")
+		used, _ = s.bytesUsed()
+	}
+	if used+projected > s.maxDBBytes {
 		return res, ErrStorageFull
 	}
 	now := nowMS(in.ReceivedAt)
@@ -251,6 +272,103 @@ func (s *Store) Enqueue(ctx context.Context, in EnqueueInput) (res EnqueueResult
 	return EnqueueResult{EventID: in.EventID, Status: "queued"}, nil
 }
 
+// EnqueueBatch persists all inputs in one transaction. Any validation or SQL
+// failure rolls back every event and delivery created by the batch.
+func (s *Store) EnqueueBatch(ctx context.Context, items []EnqueueInput) ([]EnqueueResult, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_ = ctx
+	if err := s.begin(); err != nil {
+		return nil, err
+	}
+	defer s.rollback()
+	var projected int64
+	for i := range items {
+		if len(items[i].Channels) == 0 {
+			items[i].Channels = items[i].TargetChannels
+		}
+		if items[i].EventID == "" {
+			items[i].EventID = model.NewEventID()
+		}
+		if items[i].ReceivedAt.IsZero() {
+			items[i].ReceivedAt = time.Now()
+		}
+		if items[i].ExpiresAt.IsZero() {
+			items[i].ExpiresAt = items[i].ReceivedAt.Add(24 * time.Hour)
+		}
+		if len(items[i].PayloadJSON) == 0 {
+			b, err := json.Marshal(items[i].Payload)
+			if err != nil {
+				return nil, err
+			}
+			items[i].PayloadJSON = b
+		}
+		projected += int64(len(items[i].PayloadJSON) + len(items[i].Channels)*4096 + 1024)
+	}
+	used, err := s.bytesUsed()
+	if err != nil {
+		return nil, err
+	}
+	if used+projected > s.maxDBBytes {
+		_, _ = s.db.Exec("PRAGMA wal_checkpoint(PASSIVE)")
+		used, _ = s.bytesUsed()
+	}
+	if used+projected > s.maxDBBytes {
+		return nil, ErrStorageFull
+	}
+	results := make([]EnqueueResult, 0, len(items))
+	for _, in := range items {
+		now := nowMS(in.ReceivedAt)
+		if in.IdempotencyKey != "" {
+			var fp []byte
+			var id string
+			var exp int64
+			e := s.db.QueryRow(`SELECT fingerprint,event_id,expires_at FROM idempotency_keys WHERE source=? AND idempotency_key=?`, in.Source, in.IdempotencyKey).Scan(&fp, &id, &exp)
+			if e == nil && exp > now {
+				if string(fp) != string(in.Fingerprint) {
+					return nil, ErrIdempotencyConflict
+				}
+				results = append(results, EnqueueResult{EventID: id, Status: "duplicate"})
+				continue
+			}
+			if e == nil && exp <= now {
+				if _, e = s.db.Exec(`DELETE FROM idempotency_keys WHERE source=? AND idempotency_key=?`, in.Source, in.IdempotencyKey); e != nil {
+					return nil, e
+				}
+			}
+		}
+		if in.DedupWindow > 0 {
+			var id string
+			if e := s.db.QueryRow(`SELECT event_id FROM events WHERE source=? AND fingerprint=? AND received_at>=? ORDER BY received_at DESC LIMIT 1`, in.Source, in.Fingerprint, nowMS(in.ReceivedAt.Add(-in.DedupWindow))).Scan(&id); e == nil {
+				results = append(results, EnqueueResult{EventID: id, Status: "suppressed"})
+				continue
+			}
+		}
+		enc, e := s.crypt(in.PayloadJSON, in.EventID+"|events|payload_enc")
+		if e != nil {
+			return nil, e
+		}
+		if _, e = s.db.Exec(`INSERT INTO events(event_id,source,route,severity,fingerprint,payload_enc,payload_bytes,received_at,expires_at) VALUES(?,?,?,?,?,?,?,?,?)`, in.EventID, in.Source, in.Route, string(in.Severity), in.Fingerprint, enc, len(in.PayloadJSON), now, nowMS(in.ExpiresAt)); e != nil {
+			return nil, e
+		}
+		if in.IdempotencyKey != "" {
+			if _, e = s.db.Exec(`INSERT INTO idempotency_keys(source,idempotency_key,fingerprint,event_id,expires_at) VALUES(?,?,?,?,?)`, in.Source, in.IdempotencyKey, in.Fingerprint, in.EventID, nowMS(in.ExpiresAt)); e != nil {
+				return nil, e
+			}
+		}
+		for _, ch := range in.Channels {
+			if _, e = s.db.Exec(`INSERT INTO deliveries(event_id,channel,state,next_attempt_at,created_at) VALUES(?,?,?, ?,?)`, in.EventID, ch, string(model.DeliveryPending), now, now); e != nil {
+				return nil, e
+			}
+		}
+		results = append(results, EnqueueResult{EventID: in.EventID, Status: "queued"})
+	}
+	if err := s.commit(); err != nil {
+		return nil, err
+	}
+	return results, nil
+}
+
 func (s *Store) ClaimNext(ctx context.Context, channel string, leaseDuration time.Duration) (*ClaimedDelivery, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -268,6 +386,9 @@ func (s *Store) ClaimNext(ctx context.Context, channel string, leaseDuration tim
 		var next, exp int64
 		e := s.db.QueryRow(`SELECT d.delivery_id,d.event_id,d.attempt,d.next_attempt_at,e.expires_at FROM deliveries d JOIN events e ON e.event_id=d.event_id WHERE d.channel=? AND d.state='pending' AND d.next_attempt_at<=? ORDER BY d.next_attempt_at,d.delivery_id LIMIT 1`, channel, nowMS(now)).Scan(&did, &eid, &attempt, &next, &exp)
 		if e == sql.ErrNoRows {
+			if e = s.commit(); e != nil {
+				return nil, e
+			}
 			return nil, nil
 		}
 		if e != nil {
@@ -427,17 +548,41 @@ func (s *Store) Prune(ctx context.Context, succ, dead time.Duration) (PruneStats
 	if e != nil {
 		return out, e
 	}
-	r, _ = s.db.Exec(`DELETE FROM deliveries WHERE state='succeeded' AND sent_at IS NOT NULL AND sent_at<?`, nowMS(now.Add(-succ)))
-	x, _ := r.RowsAffected()
+	r, e = s.db.Exec(`DELETE FROM deliveries WHERE state='succeeded' AND sent_at IS NOT NULL AND sent_at<?`, nowMS(now.Add(-succ)))
+	if e != nil {
+		return out, e
+	}
+	x, e := r.RowsAffected()
+	if e != nil {
+		return out, e
+	}
 	out.Deliveries += x
-	r, _ = s.db.Exec(`DELETE FROM deliveries WHERE state='dead' AND created_at<?`, nowMS(now.Add(-dead)))
-	x, _ = r.RowsAffected()
+	r, e = s.db.Exec(`DELETE FROM deliveries WHERE state='dead' AND created_at<?`, nowMS(now.Add(-dead)))
+	if e != nil {
+		return out, e
+	}
+	x, e = r.RowsAffected()
+	if e != nil {
+		return out, e
+	}
 	out.Deliveries += x
-	r, _ = s.db.Exec(`DELETE FROM idempotency_keys WHERE expires_at<=?`, nowMS(now))
-	x, _ = r.RowsAffected()
+	r, e = s.db.Exec(`DELETE FROM idempotency_keys WHERE expires_at<=?`, nowMS(now))
+	if e != nil {
+		return out, e
+	}
+	x, e = r.RowsAffected()
+	if e != nil {
+		return out, e
+	}
 	out.IdempotencyKeys = x
-	r, _ = s.db.Exec(`DELETE FROM events WHERE expires_at<=? AND NOT EXISTS(SELECT 1 FROM deliveries WHERE deliveries.event_id=events.event_id)`, nowMS(now))
-	x, _ = r.RowsAffected()
+	r, e = s.db.Exec(`DELETE FROM events WHERE expires_at<=? AND NOT EXISTS(SELECT 1 FROM deliveries WHERE deliveries.event_id=events.event_id)`, nowMS(now))
+	if e != nil {
+		return out, e
+	}
+	x, e = r.RowsAffected()
+	if e != nil {
+		return out, e
+	}
 	out.Events = x
 	if e = s.commit(); e != nil {
 		return out, e
@@ -642,7 +787,7 @@ func (s *Store) RetryDelivery(ctx context.Context, id int64) error {
 		return e
 	}
 	defer s.rollback()
-	r, e := s.db.Exec(`UPDATE deliveries SET state='pending',next_attempt_at=?,lease_token=NULL,lease_until=NULL WHERE delivery_id=? AND state IN ('dead','leased')`, nowMS(time.Now()), id)
+	r, e := s.db.Exec(`UPDATE deliveries SET state='pending',next_attempt_at=?,lease_token=NULL,lease_until=NULL WHERE delivery_id=? AND (state='dead' OR (state='leased' AND lease_until<=?))`, nowMS(time.Now()), id, nowMS(time.Now()))
 	if e != nil {
 		return e
 	}

@@ -42,3 +42,6 @@ jobs:
           tags: |
             ghcr.io/${{ steps.repo.outputs.name }}:${{ github.ref_name }}
             ghcr.io/${{ steps.repo.outputs.name }}:latest
+          build-args: |
+            VERSION=${{ github.ref_name }}
+            COMMIT=${{ github.sha }}

@@ -6,6 +6,9 @@ services:
     image: ${ALERT_RELAY_IMAGE:-ghcr.io/zaynlee-z/alert-relay:latest}
     user: "65532:65532"
     read_only: true
+    restart: unless-stopped
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=8m
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
     pids_limit: 128
@@ -18,6 +21,12 @@ services:
       - alert-relay-data:/data
     env_file:
       - .env
+    healthcheck:
+      test: ["CMD", "/alert-relay", "healthcheck", "-url", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
     networks:
       - net_core
 

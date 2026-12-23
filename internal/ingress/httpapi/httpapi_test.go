@@ -154,4 +154,95 @@ func TestHMACAndCORS(t *testing.T) {
 	}
 }
 
+func TestCORSOriginsAndHMACReplay(t *testing.T) {
+	s, st := testServer(t, nil)
+	defer st.Close()
+	s.cfg.Server.CORSOrigins = []string{"https://allowed.example"}
+	for _, origin := range []string{"", "https://allowed.example"} {
+		r := httptest.NewRequest("OPTIONS", "/v1/notify", nil)
+		if origin != "" {
+			r.Header.Set("Origin", origin)
+		}
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, r)
+		if w.Code != 204 {
+			t.Fatalf("origin %q status %d", origin, w.Code)
+		}
+		if origin == "" && w.Header().Get("Access-Control-Allow-Origin") != "" {
+			t.Fatal("empty origin received CORS header")
+		}
+		if origin != "" && w.Header().Get("Vary") != "Origin" {
+			t.Fatal("missing Vary header")
+		}
+	}
+	r := httptest.NewRequest("OPTIONS", "/v1/notify", nil)
+	r.Header.Set("Origin", "https://blocked.example")
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, r)
+	if w.Code != 403 {
+		t.Fatalf("blocked origin status %d", w.Code)
+	}
+
+	s.cfg.Server.CORSOrigins = nil
+	s.cfg.Sources[0].HMACSecret = []byte("h")
+	body := `{"body":"x","severity":"warning"}`
+	ts := fmt.Sprintf("%d", time.Now().Unix())
+	mac := hmac.New(sha256.New, []byte("h"))
+	mac.Write([]byte(ts))
+	mac.Write([]byte("."))
+	mac.Write([]byte(body))
+	for i := 0; i < 2; i++ {
+		r = httptest.NewRequest("POST", "/v1/notify", strings.NewReader(body))
+		r.Header.Set("Authorization", "Bearer secret")
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("X-Timestamp", ts)
+		r.Header.Set("X-Signature-256", hex.EncodeToString(mac.Sum(nil)))
+		w = httptest.NewRecorder()
+		s.ServeHTTP(w, r)
+		if i == 0 && w.Code != 202 {
+			t.Fatalf("first signed request %d", w.Code)
+		}
+		if i == 1 && w.Code != 401 {
+			t.Fatalf("replay status %d", w.Code)
+		}
+	}
+}
+
+func TestDedupKeyIsHashed(t *testing.T) {
+	s, st := testServer(t, nil)
+	defer st.Close()
+	s.cfg.Server.MaxBodyBytes = 512
+	s.cfg.Routes["default"] = config.RouteConfig{FieldMap: config.FieldMap{DedupKey: "dedup_key"}, Rules: []config.RouteRule{{Channels: []string{"ch"}}}}
+	body := `{"title":"t","body":"b","severity":"warning","dedup_key":"plaintext-dedup"}`
+	r := httptest.NewRequest("POST", "/v1/notify", strings.NewReader(body))
+	r.Header.Set("Authorization", "Bearer secret")
+	r.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, r)
+	if w.Code != 202 {
+		t.Fatalf("status %d", w.Code)
+	}
+	var fp []byte
+	if err := st.RawDB().QueryRow(`SELECT fingerprint FROM events LIMIT 1`).Scan(&fp); err != nil {
+		t.Fatal(err)
+	}
+	if string(fp) == "plaintext-dedup" || len(fp) != sha256.Size {
+		t.Fatalf("dedup fingerprint leaked or wrong length: %q", fp)
+	}
+}
+
+func TestSetConfigUpdatesSourceTokenLive(t *testing.T) {
+	s, st := testServer(t, nil)
+	defer st.Close()
+	next := testCfg()
+	next.Sources[0].TokenHash = sha256.Sum256([]byte("new-secret"))
+	s.SetConfig(next)
+	if w := req(s, "POST", "/v1/notify", "application/json", `{"body":"x","severity":"warning"}`, "secret"); w.Code != 401 {
+		t.Fatalf("old token status %d", w.Code)
+	}
+	if w := req(s, "POST", "/v1/notify", "application/json", `{"body":"x","severity":"warning"}`, "new-secret"); w.Code != 202 {
+		t.Fatalf("new token status %d", w.Code)
+	}
+}
+
 var _ = model.SeverityWarning

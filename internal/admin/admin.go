@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/zaynlee-Z/alert-relay/internal/config"
@@ -25,6 +26,7 @@ import (
 
 type Server struct {
 	cfg     *config.RuntimeConfig
+	current atomic.Pointer[config.RuntimeConfig]
 	store   *store.Store
 	pool    *worker.Pool
 	wake    func(string)
@@ -42,6 +44,7 @@ type Server struct {
 // wake callback and a version string.
 func NewServer(cfg *config.RuntimeConfig, st *store.Store, pool *worker.Pool, args ...interface{}) *Server {
 	s := &Server{cfg: cfg, store: st, pool: pool, started: time.Now()}
+	s.current.Store(cfg)
 	for _, arg := range args {
 		switch v := arg.(type) {
 		case func(string):
@@ -56,6 +59,14 @@ func NewServer(cfg *config.RuntimeConfig, st *store.Store, pool *worker.Pool, ar
 	}
 	s.routes()
 	return s
+}
+
+func (s *Server) SetConfig(cfg *config.RuntimeConfig) { s.current.Store(cfg); s.cfg = cfg }
+func (s *Server) currentCfg() *config.RuntimeConfig {
+	if cfg := s.current.Load(); cfg != nil {
+		return cfg
+	}
+	return s.cfg
 }
 
 func New(cfg *config.RuntimeConfig, st *store.Store, pool *worker.Pool, args ...interface{}) *Server {
@@ -199,7 +210,7 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 			breakers[k] = string(v)
 		}
 	}
-	write(w, 200, map[string]any{"stats": st, "breakers": breakers, "config": s.cfg.RedactedSummary(), "version": s.version, "uptime_seconds": time.Since(s.started).Seconds()})
+	write(w, 200, map[string]any{"stats": st, "breakers": breakers, "config": s.currentCfg().RedactedSummary(), "version": s.version, "uptime_seconds": time.Since(s.started).Seconds()})
 }
 
 func (s *Server) queue(w http.ResponseWriter, r *http.Request) {
@@ -286,7 +297,7 @@ func (s *Server) replay(w http.ResponseWriter, r *http.Request) {
 	}
 	channels := req.Channels
 	if len(channels) == 0 {
-		for ch := range s.cfg.Channels {
+		for ch := range s.currentCfg().Channels {
 			channels = append(channels, ch)
 		}
 	}
@@ -299,7 +310,7 @@ func (s *Server) replay(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) purge(w http.ResponseWriter, r *http.Request) {
-	st := s.cfg.Storage
+	st := s.currentCfg().Storage
 	res, err := s.store.Prune(r.Context(), st.SucceededRetention, st.DeadRetention)
 	if err != nil {
 		write(w, 500, map[string]string{"error": err.Error()})
@@ -325,7 +336,7 @@ func (s *Server) test(w http.ResponseWriter, r *http.Request) {
 		channels = []string{req.Channel}
 	} else if req.Route != "" {
 		var e error
-		channels, e = router.Resolve(s.cfg, req.Route, model.SeverityWarning)
+		channels, e = router.Resolve(s.currentCfg(), req.Route, model.SeverityWarning)
 		if e != nil {
 			write(w, 400, map[string]string{"error": e.Error()})
 			return

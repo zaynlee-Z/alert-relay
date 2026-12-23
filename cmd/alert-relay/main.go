@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"strings"
@@ -46,6 +47,8 @@ func main() {
 		err = ctl(os.Args[2:])
 	case "version":
 		fmt.Printf("alert-relay %s (%s)\n", version, commit)
+	case "healthcheck":
+		err = healthcheck(os.Args[2:])
 	default:
 		usage()
 		os.Exit(2)
@@ -56,7 +59,33 @@ func main() {
 	}
 }
 
-func usage() { fmt.Fprintln(os.Stderr, "usage: alert-relay <serve|validate|keygen|rekey|ctl|version>") }
+func usage() {
+	fmt.Fprintln(os.Stderr, "usage: alert-relay <serve|validate|keygen|rekey|ctl|healthcheck|version>")
+}
+
+func healthcheck(args []string) error {
+	f := flag.NewFlagSet("healthcheck", flag.ContinueOnError)
+	u := f.String("url", "http://127.0.0.1:8080/healthz", "health endpoint URL")
+	t := f.Duration("timeout", 3*time.Second, "request timeout")
+	if err := f.Parse(args); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), *t)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, *u, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := (&http.Client{Timeout: *t, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}).Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode/100 != 2 {
+		return fmt.Errorf("healthcheck returned HTTP %d", resp.StatusCode)
+	}
+	return nil
+}
 
 func load(path string) (*config.RuntimeConfig, error) {
 	if path == "" {
@@ -151,7 +180,7 @@ func serve(args []string) error {
 	defer pool.Stop(context.Background())
 	api := httpapi.NewServer(cfg, st, lim, pool.Wake)
 	api.SetBreakerProbe(pool.BreakerOpen)
-	httpSrv := &http.Server{Addr: cfg.Server.HTTPListen, Handler: api}
+	httpSrv := &http.Server{Addr: cfg.Server.HTTPListen, Handler: api, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second}
 	var httpLn net.Listener
 	if cfg.Server.TLS.Enabled {
 		tc, e := httpapi.TLSConfig(cfg.Server.TLS)
@@ -195,6 +224,12 @@ func serve(args []string) error {
 			if e := manager.ReloadFile(*path); e == nil {
 				next := manager.Snapshot()
 				if e = pool.Reload(next); e == nil {
+					st.SetCipher(next.Keyring)
+					api.SetConfig(next)
+					adm.SetConfig(next)
+					if smtpSrv != nil {
+						smtpSrv.SetConfig(next)
+					}
 					cfg = next
 				}
 			}
@@ -248,7 +283,7 @@ func ctl(args []string) error {
 			for _, p := range parts[2:] {
 				kv := strings.SplitN(strings.TrimLeft(p, "-"), "=", 2)
 				if len(kv) == 2 {
-					params = append(params, kv[0]+"="+kv[1])
+					params = append(params, url.QueryEscape(kv[0])+"="+url.QueryEscape(kv[1]))
 				}
 			}
 			if len(params) > 0 {
@@ -258,13 +293,13 @@ func ctl(args []string) error {
 			if len(parts) < 3 {
 				return fmt.Errorf("delivery id is required")
 			}
-			path = "/admin/v1/queue?delivery_id=" + parts[2]
+			path = "/admin/v1/queue?delivery_id=" + url.QueryEscape(parts[2])
 		case "retry":
 			if len(parts) < 3 {
 				return fmt.Errorf("delivery id is required")
 			}
 			method = "POST"
-			path = "/admin/v1/queue/" + parts[2] + "/retry"
+			path = "/admin/v1/queue/" + url.PathEscape(parts[2]) + "/retry"
 		case "purge":
 			method, path = "POST", "/admin/v1/queue/purge"
 		default:
@@ -276,7 +311,7 @@ func ctl(args []string) error {
 		if len(parts) < 2 {
 			return fmt.Errorf("event id is required")
 		}
-		method, path = "POST", "/admin/v1/events/"+parts[1]+"/replay"
+		method, path = "POST", "/admin/v1/events/"+url.PathEscape(parts[1])+"/replay"
 		for _, p := range parts[2:] {
 			kv := strings.SplitN(strings.TrimLeft(p, "-"), "=", 2)
 			if len(kv) == 2 && kv[0] == "channels" {

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"github.com/zaynlee-Z/alert-relay/internal/config"
 	"github.com/zaynlee-Z/alert-relay/internal/model"
+	"io"
 	"net/http"
 )
 
@@ -17,7 +18,7 @@ type BarkSender struct {
 }
 
 func NewBarkSender(n string, c config.ChannelConfig) *BarkSender {
-	return &BarkSender{Name: n, Config: c, Client: &http.Client{Timeout: c.Timeout}}
+	return &BarkSender{Name: n, Config: c, Client: newHTTPClient(c)}
 }
 func (s *BarkSender) Send(ctx context.Context, e model.Event, d model.Delivery) (DeliveryResult, error) {
 	level := "passive"
@@ -34,14 +35,15 @@ func (s *BarkSender) Send(ctx context.Context, e model.Event, d model.Delivery) 
 	}
 	req, er := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(b))
 	if er != nil {
-		return DeliveryResult{}, er
+		return DeliveryResult{}, sanitizeError(er)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, er := s.Client.Do(req)
 	if er != nil {
-		return DeliveryResult{}, classify(0, 0, er)
+		return DeliveryResult{}, classify(0, 0, sanitizeError(er))
 	}
 	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode/100 != 2 {
 		return DeliveryResult{Code: resp.StatusCode}, classify(resp.StatusCode, 0, fmt.Errorf("bark status %d", resp.StatusCode))
 	}

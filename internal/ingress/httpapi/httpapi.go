@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
 	"encoding/json"
@@ -26,16 +27,26 @@ import (
 
 type Server struct {
 	cfg         *config.RuntimeConfig
+	current     atomic.Pointer[config.RuntimeConfig]
 	st          *store.Store
 	limiter     *policy.RateLimiter
 	wake        func(string)
 	mux         *http.ServeMux
 	mu          sync.Mutex
+	replayMu    sync.Mutex
+	replays     map[string]time.Time
 	ingress     map[string]int64
 	breakerOpen func(string) bool
 }
 
 func (s *Server) SetBreakerProbe(fn func(string) bool) { s.breakerOpen = fn }
+func (s *Server) SetConfig(cfg *config.RuntimeConfig)  { s.current.Store(cfg); s.cfg = cfg }
+func (s *Server) currentCfg() *config.RuntimeConfig {
+	if cfg := s.current.Load(); cfg != nil {
+		return cfg
+	}
+	return s.cfg
+}
 
 func NewServer(cfg *config.RuntimeConfig, st *store.Store, args ...interface{}) *Server {
 	var limiter *policy.RateLimiter
@@ -51,7 +62,8 @@ func NewServer(cfg *config.RuntimeConfig, st *store.Store, args ...interface{}) 
 	if limiter == nil {
 		limiter = policy.NewRateLimiter()
 	}
-	s := &Server{cfg: cfg, st: st, limiter: limiter, wake: wake, ingress: map[string]int64{}}
+	s := &Server{cfg: cfg, st: st, limiter: limiter, wake: wake, ingress: map[string]int64{}, replays: map[string]time.Time{}}
+	s.current.Store(cfg)
 	s.routes()
 	return s
 }
@@ -88,13 +100,22 @@ func (s *Server) options(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 func (s *Server) cors(w http.ResponseWriter, r *http.Request) bool {
-	if s.cfg == nil || len(s.cfg.Server.CORSOrigins) == 0 {
+	o := r.Header.Get("Origin")
+	if o == "" {
 		return true
 	}
-	o := r.Header.Get("Origin")
-	for _, v := range s.cfg.Server.CORSOrigins {
+	cfg := s.currentCfg()
+	if cfg == nil || len(cfg.Server.CORSOrigins) == 0 {
+		return false
+	}
+	for _, v := range cfg.Server.CORSOrigins {
 		if v == o || v == "*" {
-			w.Header().Set("Access-Control-Allow-Origin", o)
+			if v == "*" {
+				w.Header().Set("Access-Control-Allow-Origin", "*")
+			} else {
+				w.Header().Set("Access-Control-Allow-Origin", o)
+			}
+			w.Header().Set("Vary", "Origin")
 			w.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS")
 			w.Header().Set("Access-Control-Allow-Headers", "Authorization, X-API-Key, Content-Type, Idempotency-Key, X-Timestamp, X-Signature-256")
 			return true
@@ -103,6 +124,7 @@ func (s *Server) cors(w http.ResponseWriter, r *http.Request) bool {
 	return false
 }
 func (s *Server) sourceFor(r *http.Request) (*config.SourceConfig, bool) {
+	cfg := s.currentCfg()
 	tok := r.Header.Get("X-API-Key")
 	if tok == "" {
 		a := r.Header.Get("Authorization")
@@ -114,8 +136,8 @@ func (s *Server) sourceFor(r *http.Request) (*config.SourceConfig, bool) {
 		return nil, false
 	}
 	got := arc.ConstantTimeTokenHash(tok)
-	for i := range s.cfg.Sources {
-		src := &s.cfg.Sources[i]
+	for i := range cfg.Sources {
+		src := &cfg.Sources[i]
 		if (src.HasTokenHash || src.TokenHash != [32]byte{}) && subtle.ConstantTimeCompare(got[:], src.TokenHash[:]) == 1 {
 			return src, true
 		}
@@ -123,6 +145,7 @@ func (s *Server) sourceFor(r *http.Request) (*config.SourceConfig, bool) {
 	return nil, false
 }
 func (s *Server) notify(w http.ResponseWriter, r *http.Request) {
+	cfg := s.currentCfg()
 	if !s.cors(w, r) {
 		s.count("http", "403")
 		http.Error(w, "forbidden", 403)
@@ -152,7 +175,7 @@ func (s *Server) notify(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "forbidden", 403)
 		return
 	}
-	max := s.cfg.Server.MaxBodyBytes
+	max := cfg.Server.MaxBodyBytes
 	if max <= 0 {
 		max = 32768
 	}
@@ -168,6 +191,32 @@ func (s *Server) notify(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid signature", 401)
 		return
 	}
+	if len(src.HMACSecret) > 0 {
+		key := src.Name + "|" + r.Header.Get("X-Timestamp") + "|" + strings.ToLower(r.Header.Get("X-Signature-256"))
+		now := time.Now()
+		s.replayMu.Lock()
+		for k, exp := range s.replays {
+			if !now.Before(exp) {
+				delete(s.replays, k)
+			}
+		}
+		if _, exists := s.replays[key]; exists {
+			s.replayMu.Unlock()
+			s.count("http", "401")
+			http.Error(w, "replayed request", 401)
+			return
+		}
+		if len(s.replays) >= 10000 {
+			for k := range s.replays {
+				delete(s.replays, k)
+				if len(s.replays) < 9000 {
+					break
+				}
+			}
+		}
+		s.replays[key] = now.Add(5 * time.Minute)
+		s.replayMu.Unlock()
+	}
 	var p model.Payload
 	var dedup string
 	ct := strings.ToLower(strings.Split(r.Header.Get("Content-Type"), ";")[0])
@@ -176,7 +225,7 @@ func (s *Server) notify(w http.ResponseWriter, r *http.Request) {
 	}
 	switch ct {
 	case "application/json", "":
-		p, dedup, err = router.NormalizeGenericJSON(raw, s.cfg.Routes[route].FieldMap)
+		p, dedup, err = router.NormalizeGenericJSON(raw, cfg.Routes[route].FieldMap)
 	case "application/x-www-form-urlencoded":
 		var vals url.Values
 		vals, err = mapForm(raw)
@@ -197,7 +246,7 @@ func (s *Server) notify(w http.ResponseWriter, r *http.Request) {
 	if p.Host == "" {
 		p.Host = src.Name
 	}
-	chs, err := router.Resolve(s.cfg, route, p.Severity)
+	chs, err := router.Resolve(cfg, route, p.Severity)
 	if err != nil || len(chs) == 0 {
 		s.count("http", "400")
 		http.Error(w, "no channels matched", 400)
@@ -214,14 +263,15 @@ func (s *Server) notify(w http.ResponseWriter, r *http.Request) {
 	}
 	fp := policy.Fingerprint(src.Name, route, p.Severity, p.Title, p.Body)
 	if dedup != "" {
-		fp = []byte(dedup)
+		h := sha256.Sum256([]byte("alert-relay:dedup:v1:" + src.Name + "|" + route + "|" + dedup))
+		fp = h[:]
 	}
 	idem := r.Header.Get("Idempotency-Key")
 	if len(idem) > 128 {
 		idem = idem[:128]
 	}
 	payloadJSON, _ := json.Marshal(p)
-	res, err := s.st.Enqueue(r.Context(), store.EnqueueInput{Source: src.Name, Route: route, Severity: p.Severity, Fingerprint: fp, Payload: p, PayloadJSON: payloadJSON, ExpiresAt: time.Now().Add(s.cfg.Storage.EventTTL), IdempotencyKey: idem, DedupWindow: src.DedupWindow, Channels: chs})
+	res, err := s.st.Enqueue(r.Context(), store.EnqueueInput{Source: src.Name, Route: route, Severity: p.Severity, Fingerprint: fp, Payload: p, PayloadJSON: payloadJSON, ExpiresAt: time.Now().Add(cfg.Storage.EventTTL), IdempotencyKey: idem, DedupWindow: src.DedupWindow, Channels: chs})
 	if err != nil {
 		status := 500
 		if err == store.ErrStorageFull {
@@ -275,7 +325,7 @@ func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
 		}
 		fmt.Fprintf(w, "alert_relay_breaker_open{channel=%q} %d\n", ch, open)
 	}
-	for ch := range s.cfg.Channels {
+	for ch := range s.currentCfg().Channels {
 		if _, ok := st.ByChannel[ch]; !ok {
 			fmt.Fprintf(w, "alert_relay_delivery_total{channel=%q,outcome=\"succeeded\"} 0\n", ch)
 			fmt.Fprintf(w, "alert_relay_delivery_total{channel=%q,outcome=\"dead\"} 0\n", ch)
@@ -313,9 +363,10 @@ func TLSConfig(c config.TLSConfig) (*tls.Config, error) {
 	}}, nil
 }
 func (s *Server) ListenAndServe() error {
-	addr := s.cfg.Server.HTTPListen
-	if s.cfg.Server.TLS.Enabled {
-		tc, e := TLSConfig(s.cfg.Server.TLS)
+	cfg := s.currentCfg()
+	addr := cfg.Server.HTTPListen
+	if cfg.Server.TLS.Enabled {
+		tc, e := TLSConfig(cfg.Server.TLS)
 		if e != nil {
 			return e
 		}

@@ -69,6 +69,50 @@ func TestAuthAndRcpt(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestMaxRecipientsAndAtomicMultiRouteEnqueue(t *testing.T) {
+	c := smtpCfg()
+	c.Server.SMTP.MaxRecipients = 1
+	c.Server.SMTP.AliasRoutes["second@example.com"] = "default"
+	st, err := store.Open(t.TempDir()+"/db", nil, int64(1<<20))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	x := newSession(NewServer(c, st), nil)
+	x.src = &c.Sources[0]
+	x.authed = true
+	if err := x.Rcpt("alerts@example.com", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := x.Rcpt("second@example.com", nil); err == nil || err.(*smtp.SMTPError).Code != 452 {
+		t.Fatalf("max recipients err=%v", err)
+	}
+	c.Server.SMTP.MaxRecipients = 10
+	c.Sources[0].AllowedRoutes = []string{"default", "second"}
+	c.Routes["second"] = config.RouteConfig{Rules: []config.RouteRule{{Channels: []string{"ch"}}}}
+	c.Server.SMTP.AliasRoutes["second@example.com"] = "second"
+	x = newSession(NewServer(c, st), nil)
+	x.src = &c.Sources[0]
+	x.authed = true
+	if err := x.Rcpt("alerts@example.com", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := x.Rcpt("second@example.com", nil); err != nil {
+		t.Fatal(err)
+	}
+	msg := "From: a@b\r\nSubject: hi\r\nContent-Type: text/plain\r\n\r\nhello"
+	if err := x.Data(strings.NewReader(msg)); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := st.RawDB().QueryRow(`SELECT COUNT(*) FROM events`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 2 {
+		t.Fatalf("atomic route events=%d", n)
+	}
+}
 func TestDataOversizeAndEnqueue(t *testing.T) {
 	c := smtpCfg()
 	st, e := store.Open(t.TempDir() + "/db")

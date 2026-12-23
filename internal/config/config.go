@@ -453,7 +453,17 @@ func (c *Config) Validate() error {
 			if ch.TLSMode != "ssl" && ch.TLSMode != "starttls" && !ch.AllowInsecurePlaintext {
 				return fmt.Errorf("smtp channel %s requires ssl or starttls", name)
 			}
-		case "telegram", "bark", "webhook":
+		case "telegram":
+			if ch.APIBase != "" {
+				u, err := url.Parse(ch.APIBase)
+				if err != nil || u.Scheme == "" || u.Host == "" {
+					return fmt.Errorf("channel %s api_base: invalid URL", name)
+				}
+				if u.Scheme != "https" && !ch.AllowInsecureHTTP {
+					return fmt.Errorf("channel %s api_base requires https", name)
+				}
+			}
+		case "bark", "webhook":
 			if ch.ResolvedURL != "" {
 				u, err := url.Parse(ch.ResolvedURL)
 				if err != nil {

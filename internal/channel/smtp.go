@@ -41,16 +41,42 @@ func (s *SMTPSender) Send(ctx context.Context, e model.Event, d model.Delivery) 
 	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12, ServerName: host, InsecureSkipVerify: c.InsecureSkipVerify}
 	var cl *smtp.Client
 	var err error
+	timeout := c.Timeout
+	if timeout <= 0 {
+		timeout = 15 * time.Second
+	}
+	deadline := time.Now().Add(timeout)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	dialer := net.Dialer{Timeout: timeout}
+	conn, err := dialer.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return DeliveryResult{}, classifySMTP(err)
+	}
+	if err = conn.SetDeadline(deadline); err != nil {
+		_ = conn.Close()
+		return DeliveryResult{}, classifySMTP(err)
+	}
+	closeOnCancel := make(chan struct{})
+	defer close(closeOnCancel)
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = conn.Close()
+		case <-closeOnCancel:
+		}
+	}()
 	switch strings.ToLower(c.TLSMode) {
 	case "ssl":
-		cl, err = smtp.DialTLS(addr, tlsCfg)
+		cl = smtp.NewClient(tls.Client(conn, tlsCfg))
 	case "starttls":
-		cl, err = smtp.DialStartTLS(addr, tlsCfg)
+		cl, err = smtp.NewClientStartTLS(conn, tlsCfg)
 	default:
 		if !c.AllowInsecurePlaintext {
 			return DeliveryResult{}, &SendError{Kind: policy.ErrPermanent, Err: fmt.Errorf("plaintext SMTP disabled")}
 		}
-		cl, err = smtp.Dial(addr)
+		cl = smtp.NewClient(conn)
 	}
 	if err != nil {
 		return DeliveryResult{}, classifySMTP(err)
@@ -75,7 +101,20 @@ func (s *SMTPSender) Send(ctx context.Context, e model.Event, d model.Delivery) 
 		return DeliveryResult{}, &SendError{Kind: policy.ErrPermanent, Err: fmt.Errorf("no recipients")}
 	}
 	subject := mime.QEncoding.Encode("UTF-8", model.SanitizeHeader(e.Payload.Title))
-	mid := fmt.Sprintf("<%s.%s@%s>", e.EventID, s.Name, host)
+	cleanPart := func(v string) string {
+		v = model.SanitizeHeader(v)
+		v = strings.Map(func(r rune) rune {
+			if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '-' || r == '_' {
+				return r
+			}
+			return '-'
+		}, v)
+		if v == "" {
+			return "channel"
+		}
+		return v
+	}
+	mid := fmt.Sprintf("<%s.%s@%s>", cleanPart(e.EventID), cleanPart(s.Name), cleanPart(host))
 	msg := fmt.Sprintf("From: %s\r\nTo: %s\r\nSubject: %s\r\nDate: %s\r\nMessage-ID: %s\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n%s\r\n", from, strings.Join(tos, ", "), subject, time.Now().UTC().Format(time.RFC1123Z), mid, e.Payload.Body)
 	if err = cl.SendMail(from, tos, bytes.NewBufferString(msg)); err != nil {
 		return DeliveryResult{}, classifySMTP(err)

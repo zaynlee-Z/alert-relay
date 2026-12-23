@@ -22,7 +22,7 @@ type TelegramSender struct {
 }
 
 func NewTelegramSender(n string, c config.ChannelConfig) *TelegramSender {
-	return &TelegramSender{Name: n, Config: c, Client: &http.Client{Timeout: c.Timeout}}
+	return &TelegramSender{Name: n, Config: c, Client: newHTTPClient(c)}
 }
 func (s *TelegramSender) Send(ctx context.Context, e model.Event, d model.Delivery) (DeliveryResult, error) {
 	base := s.Config.APIBase
@@ -35,12 +35,12 @@ func (s *TelegramSender) Send(ctx context.Context, e model.Event, d model.Delive
 	body, _ := json.Marshal(map[string]any{"chat_id": s.Config.ChatID, "text": text})
 	req, er := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if er != nil {
-		return DeliveryResult{}, er
+		return DeliveryResult{}, sanitizeError(er)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, er := s.Client.Do(req)
 	if er != nil {
-		return DeliveryResult{}, classify(0, 0, er)
+		return DeliveryResult{}, classify(0, 0, sanitizeError(er))
 	}
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))

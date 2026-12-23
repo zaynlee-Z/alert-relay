@@ -48,6 +48,10 @@ func TestValidationFailures(t *testing.T) {
 	if _, err := LoadYAML([]byte(y)); err == nil {
 		t.Fatal("insecure outbound URL accepted")
 	}
+	tg := strings.Replace(validYAML("MASTER_KEY"), "type: webhook", "type: telegram\n    api_base: http://telegram.example", 1)
+	if _, err := LoadYAML([]byte(tg)); err == nil {
+		t.Fatal("insecure telegram api_base accepted")
+	}
 }
 
 func TestSecretFileAndReloadRollback(t *testing.T) {
