@@ -86,6 +86,24 @@ func TestAdminHandlers(t *testing.T) {
 		t.Log("expected worker unavailable or channel error")
 	}
 }
+
+func TestAdminTestParameters(t *testing.T) {
+	testReq := testRequest{Severity: "critical", Host: "us-west-01", Source: "komari", ActionURL: "https://status.example.com", ActionLabel: "Status", Title: "test", Body: "test"}
+	sev, err := model.ParseSeverity(testReq.Severity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev := buildTestEvent(testReq, sev)
+	if ev.Severity != model.SeverityCritical || ev.Payload.Severity != model.SeverityCritical || ev.Payload.Host != "us-west-01" || ev.Payload.Source != "komari" || ev.Payload.ActionURL != "https://status.example.com" || ev.Payload.ActionLabel != "Status" {
+		t.Fatalf("event=%+v", ev)
+	}
+	s, st, _ := testAdmin(t)
+	defer st.Close()
+	w := req(s, "POST", "/admin/v1/test", []byte(`{"channel":"missing","severity":"critical","host":"us-west-01","source":"komari","action_url":"https://status.example.com","action_label":"Status"}`))
+	if w.Code != 200 {
+		t.Fatalf("test endpoint %d %s", w.Code, w.Body.String())
+	}
+}
 func TestAdminRetry(t *testing.T) {
 	s, st, _ := testAdmin(t)
 	defer st.Close()

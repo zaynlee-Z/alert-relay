@@ -69,17 +69,20 @@ func NormalizeGenericJSON(raw []byte, fm config.FieldMap) (model.Payload, string
 	title := cleanString(get(fm.Title, "title", "subject", "summary", "event"))
 	body := stringValue(get(fm.Body, "body", "message", "text", "content", "description"))
 	sevRaw := cleanString(get(fm.Severity, "severity", "level"))
-	sev, e := model.ParseSeverity(sevRaw)
-	if e != nil {
-		return model.Payload{}, "", e
+	sev := model.SeverityWarning
+	if sevRaw == "" {
+		sev = inferSeverity(title)
+	} else {
+		var e error
+		sev, e = model.ParseSeverity(sevRaw)
+		if e != nil {
+			return model.Payload{}, "", e
+		}
 	}
-	source := cleanString(get(fm.Source, "host", "source", "sender", "service", "name"))
-	host := source
-	if fm.Host != "" {
-		host = cleanString(get(fm.Host))
-	}
-	if v, ok := lookup(obj, "host"); ok {
-		host = cleanString(v)
+	source := cleanString(get(fm.Source, "source", "sender", "service", "name", "host"))
+	host := cleanString(get(fm.Host, "host", "node", "server", "hostname"))
+	if host == "" {
+		host = source
 	}
 	tags := stringSlice(get(fm.Tags, "tags", "keys"))
 	htmlBody := stringValue(get("html"))
@@ -213,9 +216,16 @@ func NormalizeForm(values url.Values) (model.Payload, string, error) {
 	}
 	title := get("title", "subject", "summary", "event")
 	body := get("body", "message", "text", "content", "description")
-	sev, e := model.ParseSeverity(get("severity", "level"))
-	if e != nil {
-		return model.Payload{}, "", e
+	sevRaw := get("severity", "level")
+	sev := model.SeverityWarning
+	if strings.TrimSpace(sevRaw) == "" {
+		sev = inferSeverity(title)
+	} else {
+		var e error
+		sev, e = model.ParseSeverity(sevRaw)
+		if e != nil {
+			return model.Payload{}, "", e
+		}
 	}
 	if strings.TrimSpace(title) == "" && strings.TrimSpace(body) == "" {
 		return model.Payload{}, "", errors.New("title or body is required")
@@ -223,8 +233,12 @@ func NormalizeForm(values url.Values) (model.Payload, string, error) {
 	tags := stringSlice(get("tags", "keys"))
 	ts := parseTime(get("timestamp", "time"))
 	dedup := get("dedup_key", "fingerprint")
-	source := get("host", "source", "sender", "service", "name")
-	return model.Payload{Title: model.SanitizeHeader(strings.TrimSpace(title)), Body: body, Severity: sev, Source: source, Host: model.SanitizeHeader(source), Tags: tags, Timestamp: ts}, dedup, nil
+	source := get("source", "sender", "service", "name", "host")
+	host := get("host", "node", "server", "hostname")
+	if strings.TrimSpace(host) == "" {
+		host = source
+	}
+	return model.Payload{Title: model.SanitizeHeader(strings.TrimSpace(title)), Body: body, Severity: sev, Source: source, Host: model.SanitizeHeader(host), Tags: tags, Timestamp: ts}, dedup, nil
 }
 func NormalizePlainText(body []byte, headerTitle string) (model.Payload, error) {
 	title := model.SanitizeHeader(strings.TrimSpace(headerTitle))
@@ -232,6 +246,21 @@ func NormalizePlainText(body []byte, headerTitle string) (model.Payload, error) 
 	if title == "" && strings.TrimSpace(text) == "" {
 		return model.Payload{}, errors.New("title or body is required")
 	}
-	sev, _ := model.ParseSeverity("")
+	sev := inferSeverity(title)
 	return model.Payload{Title: title, Body: text, Severity: sev}, nil
+}
+
+func inferSeverity(title string) model.Severity {
+	lower := strings.ToLower(title)
+	for _, marker := range []string{"offline", "down", "unreachable", "critical", "fatal", "panic", "离线", "宕机", "不可达", "失联", "严重"} {
+		if strings.Contains(lower, marker) {
+			return model.SeverityCritical
+		}
+	}
+	for _, marker := range []string{"resolved", "recovered", "online", "恢复", "上线"} {
+		if strings.Contains(lower, marker) {
+			return model.SeverityInfo
+		}
+	}
+	return model.SeverityWarning
 }

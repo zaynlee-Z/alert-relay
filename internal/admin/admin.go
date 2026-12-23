@@ -40,6 +40,18 @@ type Server struct {
 	mu      sync.Mutex
 }
 
+type testRequest struct {
+	Channel     string `json:"channel"`
+	Route       string `json:"route"`
+	Title       string `json:"title"`
+	Body        string `json:"body"`
+	Severity    string `json:"severity"`
+	Host        string `json:"host"`
+	Source      string `json:"source"`
+	ActionURL   string `json:"action_url"`
+	ActionLabel string `json:"action_label"`
+}
+
 // NewServer constructs an admin server. Optional arguments may include a
 // wake callback and a version string.
 func NewServer(cfg *config.RuntimeConfig, st *store.Store, pool *worker.Pool, args ...interface{}) *Server {
@@ -320,10 +332,18 @@ func (s *Server) purge(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) test(w http.ResponseWriter, r *http.Request) {
-	var req struct{ Channel, Route, Title, Body string }
+	var req testRequest
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
 		write(w, 400, map[string]string{"error": "invalid JSON"})
 		return
+	}
+	sev, err := model.ParseSeverity(req.Severity)
+	if err != nil {
+		write(w, 400, map[string]string{"error": err.Error()})
+		return
+	}
+	if req.Source == "" {
+		req.Source = "admin"
 	}
 	if req.Title == "" {
 		req.Title = "alert-relay test"
@@ -336,7 +356,7 @@ func (s *Server) test(w http.ResponseWriter, r *http.Request) {
 		channels = []string{req.Channel}
 	} else if req.Route != "" {
 		var e error
-		channels, e = router.Resolve(s.currentCfg(), req.Route, model.SeverityWarning)
+		channels, e = router.Resolve(s.currentCfg(), req.Route, sev)
 		if e != nil {
 			write(w, 400, map[string]string{"error": e.Error()})
 			return
@@ -345,7 +365,7 @@ func (s *Server) test(w http.ResponseWriter, r *http.Request) {
 		write(w, 400, map[string]string{"error": "channel or route is required"})
 		return
 	}
-	ev := model.Event{EventID: model.NewEventID(), Source: "admin", Route: req.Route, Severity: model.SeverityWarning, Payload: model.Payload{Title: req.Title, Body: req.Body, Severity: model.SeverityWarning, Source: "admin", Timestamp: time.Now()}, ReceivedAt: time.Now(), ExpiresAt: time.Now().Add(time.Hour)}
+	ev := buildTestEvent(req, sev)
 	results := map[string]any{}
 	for _, ch := range channels {
 		if s.pool == nil {
@@ -360,6 +380,11 @@ func (s *Server) test(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	write(w, 200, map[string]any{"event_id": ev.EventID, "results": results})
+}
+
+func buildTestEvent(req testRequest, sev model.Severity) model.Event {
+	now := time.Now()
+	return model.Event{EventID: model.NewEventID(), Source: req.Source, Route: req.Route, Severity: sev, Payload: model.Payload{Title: req.Title, Body: req.Body, Severity: sev, Source: req.Source, Host: req.Host, ActionURL: req.ActionURL, ActionLabel: req.ActionLabel, Timestamp: now}, ReceivedAt: now, ExpiresAt: now.Add(time.Hour)}
 }
 
 func statusError(w http.ResponseWriter, err error) {

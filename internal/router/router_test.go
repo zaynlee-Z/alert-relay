@@ -30,3 +30,31 @@ func TestResolveAndNormalize(t *testing.T) {
 		t.Fatalf("plain=%+v err=%v", plain, err)
 	}
 }
+
+func TestNormalizeSourceHostAndSeverityInference(t *testing.T) {
+	p, _, err := NormalizeGenericJSON([]byte(`{"title":"节点离线：us-west-01","source":"komari","host":"us-west-01"}`), config.FieldMap{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Source != "komari" || p.Host != "us-west-01" || p.Severity != model.SeverityCritical {
+		t.Fatalf("payload=%+v", p)
+	}
+	p, _, err = NormalizeGenericJSON([]byte(`{"title":"节点离线：us-west-01","source":"komari","host":"us-west-01","severity":"info"}`), config.FieldMap{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Severity != model.SeverityInfo {
+		t.Fatalf("explicit severity=%q", p.Severity)
+	}
+	f, _, err := NormalizeForm(url.Values{"title": {"节点离线：us-west-01"}, "source": {"komari"}, "host": {"us-west-01"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.Source != "komari" || f.Host != "us-west-01" || f.Severity != model.SeverityCritical {
+		t.Fatalf("form payload=%+v", f)
+	}
+	plain, err := NormalizePlainText([]byte("details"), "节点离线：us-west-01")
+	if err != nil || plain.Severity != model.SeverityCritical {
+		t.Fatalf("plain payload=%+v err=%v", plain, err)
+	}
+}

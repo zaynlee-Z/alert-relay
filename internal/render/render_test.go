@@ -24,6 +24,21 @@ func TestBuiltInEmailEscapesAndRendersFacts(t *testing.T) {
 	}
 }
 
+func TestEmailFooterDoesNotDuplicatePillsInHTMLMeta(t *testing.T) {
+	e := testEvent()
+	e.Payload.Source = "komari"
+	e.Payload.Tags = []string{"offline", "prod"}
+	_, _, body := RenderEmail(e)
+	if got := strings.Count(body, `class="ar-pill"`); got != 3 {
+		t.Fatalf("pill spans=%d", got)
+	}
+	for _, pill := range []string{"komari", "offline", "prod"} {
+		if got := strings.Count(body, ">"+pill+"</span>"); got != 1 {
+			t.Fatalf("%s occurrences=%d", pill, got)
+		}
+	}
+}
+
 func TestPayloadSourceIsPreferredForDisplay(t *testing.T) {
 	e := testEvent()
 	e.Source = "authenticated-source"
