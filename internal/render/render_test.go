@@ -1,6 +1,7 @@
 package render
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -150,6 +151,27 @@ func TestDecoupledLayoutsLocaleThemeAndOTP(t *testing.T) {
 	bark := RenderBarkWithOptions(e, DefaultOptions())
 	if bark.Copy != "849201" || bark.URL != "" {
 		t.Fatalf("bark=%+v", bark)
+	}
+}
+
+func TestThemeKindStylesRenderTintedBadge(t *testing.T) {
+	for _, theme := range []string{"clean", "linear", "apple", "github", "morandi", "ops", "slate", "minimal"} {
+		t.Run(theme, func(t *testing.T) {
+			ks := GetTheme(theme).Kinds["critical"]
+			_, _, body := RenderEmailWithOptions(testEvent(), Options{Locale: "en", Theme: theme, Align: "center", Logo: "off"})
+			if !strings.Contains(body, fmt.Sprintf(`class="ar-badge" style="font-size:11px;padding:2px 8px;border-radius:10px;background:%s;border:1px solid %s;color:%s;`, ks.Bg, ks.Border, ks.Ink)) {
+				t.Fatalf("badge light colors missing for %s", theme)
+			}
+			if !strings.Contains(body, fmt.Sprintf(`background:%s;margin-right:4px;`, ks.Bar)) {
+				t.Fatalf("badge dot color missing for %s", theme)
+			}
+			if !strings.Contains(body, fmt.Sprintf(`.ar-badge{background:%s!important;border-color:%s!important;color:%s!important}`, ks.DarkBg, ks.DarkBorder, ks.DarkInk)) {
+				t.Fatalf("badge dark colors missing for %s", theme)
+			}
+			if !strings.Contains(body, fmt.Sprintf(`style="height:4px;background:%s;`, ks.Bar)) {
+				t.Fatalf("top bar color missing for %s", theme)
+			}
+		})
 	}
 }
 

@@ -77,6 +77,18 @@ func TestRenderConfigYAMLAndValidation(t *testing.T) {
 	}
 }
 
+func TestRenderThemePaletteNamesValidate(t *testing.T) {
+	os.Setenv("MASTER_KEY", strings.Repeat("a", 64))
+	os.Setenv("SRC_TOKEN", "x")
+	defer os.Clearenv()
+	for _, theme := range []string{"clean", "linear", "apple", "github", "morandi", "ops", "slate", "minimal"} {
+		y := validYAML("MASTER_KEY") + "render:\n  theme: " + theme + "\n"
+		if _, err := LoadYAML([]byte(y)); err != nil {
+			t.Fatalf("theme %q rejected: %v", theme, err)
+		}
+	}
+}
+
 func TestValidationFailures(t *testing.T) {
 	os.Setenv("MASTER_KEY", strings.Repeat("a", 64))
 	os.Setenv("SRC_TOKEN", "x")

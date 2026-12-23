@@ -509,8 +509,12 @@ func (c *Config) Validate() error {
 	if c.Render.Locale != "zh" && c.Render.Locale != "en" {
 		return fmt.Errorf("render.locale must be zh or en, got %q", c.Render.Locale)
 	}
-	if c.Render.Theme != "clean" && c.Render.Theme != "slate" && c.Render.Theme != "minimal" {
-		return fmt.Errorf("render.theme must be clean, slate, or minimal, got %q", c.Render.Theme)
+	validThemes := map[string]bool{
+		"clean": true, "linear": true, "apple": true, "github": true,
+		"morandi": true, "ops": true, "slate": true, "minimal": true,
+	}
+	if !validThemes[c.Render.Theme] {
+		return fmt.Errorf("render.theme must be clean, linear, apple, github, morandi, ops, slate, or minimal, got %q", c.Render.Theme)
 	}
 	if c.Render.Align != "smart" && c.Render.Align != "center" && c.Render.Align != "left" {
 		return fmt.Errorf("render.align must be smart, center, or left, got %q", c.Render.Align)
