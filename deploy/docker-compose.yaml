@@ -17,7 +17,8 @@ services:
       - "127.0.0.1:${ALERT_RELAY_HTTP_PORT:-18080}:8080/tcp"
       - "127.0.0.1:${ALERT_RELAY_SMTP_PORT:-12525}:2525/tcp"
     volumes:
-      - ./config.yaml:/config/config.yaml:ro
+      # Optional advanced multi-route configuration.
+      # - ./config.yaml:/config/config.yaml:ro
       - alert-relay-data:/data
     env_file:
       - .env

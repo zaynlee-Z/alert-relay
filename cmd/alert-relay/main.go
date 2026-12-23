@@ -61,6 +61,7 @@ func main() {
 
 func usage() {
 	fmt.Fprintln(os.Stderr, "usage: alert-relay <serve|validate|keygen|rekey|ctl|healthcheck|version>")
+	fmt.Fprintln(os.Stderr, "serve, validate, and rekey auto-detect -config, ALERT_RELAY_CONFIG, /config/config.yaml, or pure environment mode")
 }
 
 func healthcheck(args []string) error {
@@ -88,10 +89,17 @@ func healthcheck(args []string) error {
 }
 
 func load(path string) (*config.RuntimeConfig, error) {
-	if path == "" {
-		return nil, fmt.Errorf("-config is required")
+	var cfg *config.RuntimeConfig
+	var err error
+	if path != "" {
+		cfg, err = config.LoadFile(path)
+	} else if envPath := strings.TrimSpace(os.Getenv("ALERT_RELAY_CONFIG")); envPath != "" {
+		cfg, err = config.LoadFile(envPath)
+	} else if _, statErr := os.Stat("/config/config.yaml"); statErr == nil {
+		cfg, err = config.LoadFile("/config/config.yaml")
+	} else {
+		cfg, err = config.LoadFromEnv()
 	}
-	cfg, err := config.LoadFile(path)
 	if err != nil {
 		return nil, err
 	}
@@ -106,7 +114,7 @@ func load(path string) (*config.RuntimeConfig, error) {
 
 func validate(args []string) error {
 	f := flag.NewFlagSet("validate", flag.ContinueOnError)
-	path := f.String("config", "", "configuration path")
+	path := f.String("config", "", "optional configuration path (auto-detects file or pure environment mode)")
 	if err := f.Parse(args); err != nil {
 		return err
 	}
@@ -132,7 +140,7 @@ func keygen() error {
 
 func rekey(args []string) error {
 	f := flag.NewFlagSet("rekey", flag.ContinueOnError)
-	path := f.String("config", "", "configuration path")
+	path := f.String("config", "", "optional configuration path (auto-detects file or pure environment mode)")
 	if err := f.Parse(args); err != nil {
 		return err
 	}
@@ -157,9 +165,21 @@ func rekey(args []string) error {
 
 func serve(args []string) error {
 	f := flag.NewFlagSet("serve", flag.ContinueOnError)
-	path := f.String("config", "", "configuration path")
+	path := f.String("config", "", "optional configuration path (auto-detects file or pure environment mode)")
 	if err := f.Parse(args); err != nil {
 		return err
+	}
+	configPath := strings.TrimSpace(*path)
+	fileMode := configPath != ""
+	if !fileMode {
+		configPath = strings.TrimSpace(os.Getenv("ALERT_RELAY_CONFIG"))
+		fileMode = configPath != ""
+	}
+	if !fileMode {
+		if _, err := os.Stat("/config/config.yaml"); err == nil {
+			configPath = "/config/config.yaml"
+			fileMode = true
+		}
 	}
 	cfg, err := load(*path)
 	if err != nil {
@@ -221,7 +241,17 @@ func serve(args []string) error {
 	for {
 		switch <-sig {
 		case syscall.SIGHUP:
-			if e := manager.ReloadFile(*path); e == nil {
+			var e error
+			if fileMode {
+				e = manager.ReloadFile(configPath)
+			} else {
+				var next *config.RuntimeConfig
+				next, e = config.LoadFromEnv()
+				if e == nil {
+					manager.Publish(next)
+				}
+			}
+			if e == nil {
 				next := manager.Snapshot()
 				if e = pool.Reload(next); e == nil {
 					st.SetCipher(next.Keyring)

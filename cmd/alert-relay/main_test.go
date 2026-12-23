@@ -43,6 +43,34 @@ func TestValidate(t *testing.T) {
 		t.Fatal("expected invalid config")
 	}
 }
+
+func TestValidatePureEnv(t *testing.T) {
+	previous := os.Environ()
+	os.Clearenv()
+	t.Cleanup(func() {
+		os.Clearenv()
+		for _, item := range previous {
+			parts := strings.SplitN(item, "=", 2)
+			_ = os.Setenv(parts[0], parts[1])
+		}
+	})
+	key, err := arc.Keygen()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, value := range map[string]string{
+		"ALERT_RELAY_MASTER_KEY": key,
+		"SOURCE_API_TOKEN":       "token",
+		"WEBHOOK_URL":            "https://hook.example.test/notify",
+	} {
+		if err := os.Setenv(name, value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := validate(nil); err != nil {
+		t.Fatal(err)
+	}
+}
 func TestRekey(t *testing.T) {
 	d := t.TempDir()
 	db := filepath.Join(d, "db.sqlite")

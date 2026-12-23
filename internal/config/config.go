@@ -9,6 +9,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -111,14 +113,19 @@ type ChannelConfig struct {
 	MaxConcurrency                                    int               `yaml:"max_concurrency"`
 	Breaker                                           BreakerConfig     `yaml:"breaker"`
 	Host                                              string            `yaml:"host"`
+	HostEnv                                           string            `yaml:"host_env"`
 	Port                                              int               `yaml:"port"`
+	PortEnv                                           string            `yaml:"port_env"`
 	TLSMode                                           string            `yaml:"tls_mode"`
+	TLSModeEnv                                        string            `yaml:"tls_mode_env"`
 	UsernameEnv                                       string            `yaml:"username_env"`
 	UsernameFile                                      string            `yaml:"username_file"`
 	PasswordEnv                                       string            `yaml:"password_env"`
 	PasswordFile                                      string            `yaml:"password_file"`
 	From                                              string            `yaml:"from"`
+	FromEnv                                           string            `yaml:"from_env"`
 	To                                                []string          `yaml:"to"`
+	ToEnv                                             string            `yaml:"to_env"`
 	BotTokenEnv                                       string            `yaml:"bot_token_env"`
 	BotTokenFile                                      string            `yaml:"bot_token_file"`
 	ChatIDEnv                                         string            `yaml:"chat_id_env"`
@@ -269,6 +276,50 @@ func resolveSecretFallback(envName, fileName, fallbackEnv, fallbackFile string, 
 	return resolveSecret(envName, fileName, strict)
 }
 
+func splitEnvList(value string) []string {
+	parts := strings.Split(value, ",")
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if part = strings.TrimSpace(part); part != "" {
+			out = append(out, part)
+		}
+	}
+	return out
+}
+
+func applyChannelEnvRefs(ch *ChannelConfig) error {
+	if ch.HostEnv != "" {
+		if value, ok := os.LookupEnv(ch.HostEnv); ok && strings.TrimSpace(value) != "" {
+			ch.Host = strings.TrimSpace(value)
+		}
+	}
+	if ch.PortEnv != "" {
+		if value, ok := os.LookupEnv(ch.PortEnv); ok && strings.TrimSpace(value) != "" {
+			port, err := strconv.Atoi(strings.TrimSpace(value))
+			if err != nil {
+				return fmt.Errorf("channel port env %s: invalid integer %q", ch.PortEnv, value)
+			}
+			ch.Port = port
+		}
+	}
+	if ch.TLSModeEnv != "" {
+		if value, ok := os.LookupEnv(ch.TLSModeEnv); ok && strings.TrimSpace(value) != "" {
+			ch.TLSMode = strings.TrimSpace(value)
+		}
+	}
+	if ch.FromEnv != "" {
+		if value, ok := os.LookupEnv(ch.FromEnv); ok && strings.TrimSpace(value) != "" {
+			ch.From = strings.TrimSpace(value)
+		}
+	}
+	if ch.ToEnv != "" {
+		if value, ok := os.LookupEnv(ch.ToEnv); ok && strings.TrimSpace(value) != "" {
+			ch.To = splitEnvList(value)
+		}
+	}
+	return nil
+}
+
 func (c *RuntimeConfig) resolveSecrets() error {
 	for i := range c.Sources {
 		s := &c.Sources[i]
@@ -331,6 +382,9 @@ func (c *RuntimeConfig) resolveSecrets() error {
 	}
 	for name, ch := range c.Channels {
 		var err error
+		if err = applyChannelEnvRefs(&ch); err != nil {
+			return err
+		}
 		ch.Username, err = resolveSecret(ch.UsernameEnv, ch.UsernameFile, c.StrictSecrets)
 		if err != nil {
 			return err
@@ -503,6 +557,321 @@ func LoadYAML(data []byte, strict ...bool) (*RuntimeConfig, error) {
 	return r, nil
 }
 
+func envValue(name string) (string, bool) {
+	value, ok := os.LookupEnv(name)
+	if !ok || strings.TrimSpace(value) == "" {
+		return "", false
+	}
+	return strings.TrimSpace(value), true
+}
+
+func envString(name, fallback string) string {
+	if value, ok := envValue(name); ok {
+		return value
+	}
+	return fallback
+}
+
+func envBool(name string, fallback bool) (bool, error) {
+	value, ok := os.LookupEnv(name)
+	if !ok || strings.TrimSpace(value) == "" {
+		return fallback, nil
+	}
+	parsed, err := strconv.ParseBool(strings.TrimSpace(value))
+	if err != nil {
+		return false, fmt.Errorf("%s must be true or false", name)
+	}
+	return parsed, nil
+}
+
+func envInt64(name string, fallback int64) (int64, error) {
+	value, ok := envValue(name)
+	if !ok {
+		return fallback, nil
+	}
+	parsed, err := strconv.ParseInt(value, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("%s must be an integer", name)
+	}
+	return parsed, nil
+}
+
+func envInt(name string, fallback int) (int, error) {
+	value, ok := envValue(name)
+	if !ok {
+		return fallback, nil
+	}
+	parsed, err := strconv.Atoi(value)
+	if err != nil {
+		return 0, fmt.Errorf("%s must be an integer", name)
+	}
+	return parsed, nil
+}
+
+func envDuration(name string, fallback time.Duration) (time.Duration, error) {
+	value, ok := envValue(name)
+	if !ok {
+		return fallback, nil
+	}
+	parsed, err := time.ParseDuration(value)
+	if err != nil {
+		return 0, fmt.Errorf("%s must be a duration", name)
+	}
+	return parsed, nil
+}
+
+func envChannels(name string) []string {
+	if value, ok := envValue(name); ok {
+		return splitEnvList(value)
+	}
+	return nil
+}
+
+// LoadFromEnv constructs a complete runtime configuration without requiring a YAML file.
+func LoadFromEnv() (*RuntimeConfig, error) {
+	httpListen := envString("ALERT_RELAY_HTTP_LISTEN", "0.0.0.0:8080")
+	adminSocket := envString("ALERT_RELAY_ADMIN_SOCKET", "/data/admin.sock")
+	maxBodyBytes, err := envInt64("ALERT_RELAY_MAX_BODY_BYTES", 32768)
+	if err != nil {
+		return nil, err
+	}
+	tlsEnabled, err := envBool("ALERT_RELAY_TLS_ENABLED", false)
+	if err != nil {
+		return nil, err
+	}
+	allowWildcard, err := envBool("ALERT_RELAY_ALLOW_INSECURE_WILDCARD", !tlsEnabled && (listenHost(httpListen) == "0.0.0.0" || listenHost(httpListen) == "::"))
+	if err != nil {
+		return nil, err
+	}
+
+	_, smtpPasswordSet := envValue("SMTP_IN_PASSWORD")
+	smtpPasswordEnv := "SMTP_IN_PASSWORD"
+	if !smtpPasswordSet {
+		_, smtpPasswordSet = envValue("ALERT_RELAY_SMTP_PASSWORD")
+		smtpPasswordEnv = "ALERT_RELAY_SMTP_PASSWORD"
+	}
+	smtpCIDRs := envChannels("ALERT_RELAY_SMTP_ALLOW_NO_AUTH_CIDRS")
+	for _, cidr := range smtpCIDRs {
+		if _, _, parseErr := net.ParseCIDR(cidr); parseErr != nil {
+			return nil, fmt.Errorf("ALERT_RELAY_SMTP_ALLOW_NO_AUTH_CIDRS contains invalid CIDR %q", cidr)
+		}
+	}
+	smtpEnabledDefault := smtpPasswordSet || len(smtpCIDRs) > 0
+	smtpEnabled, err := envBool("ALERT_RELAY_SMTP_ENABLED", smtpEnabledDefault)
+	if err != nil {
+		return nil, err
+	}
+	smtpRequireAuth, err := envBool("ALERT_RELAY_SMTP_REQUIRE_AUTH", true)
+	if err != nil {
+		return nil, err
+	}
+	smtpListen := envString("ALERT_RELAY_SMTP_LISTEN", "0.0.0.0:2525")
+	smtpDomain := envString("ALERT_RELAY_SMTP_DOMAIN", "alert-relay.local")
+	smtpAliases := map[string]string{}
+	if value, ok := envValue("ALERT_RELAY_SMTP_ALIASES"); ok {
+		for _, item := range splitEnvList(value) {
+			parts := strings.SplitN(item, "=", 2)
+			if len(parts) != 2 || strings.TrimSpace(parts[0]) == "" || strings.TrimSpace(parts[1]) == "" {
+				return nil, fmt.Errorf("ALERT_RELAY_SMTP_ALIASES entry %q must be addr=route", item)
+			}
+			smtpAliases[strings.ToLower(strings.TrimSpace(parts[0]))] = strings.TrimSpace(parts[1])
+		}
+	} else {
+		smtpAliases[strings.ToLower("default@"+smtpDomain)] = "default"
+		smtpAliases[strings.ToLower("alerts@"+smtpDomain)] = "default"
+	}
+
+	dbMax, err := envInt64("ALERT_RELAY_MAX_DB_BYTES", 4194304)
+	if err != nil {
+		return nil, err
+	}
+	eventTTL, err := envDuration("ALERT_RELAY_EVENT_TTL", 24*time.Hour)
+	if err != nil {
+		return nil, err
+	}
+	succeededRetention, err := envDuration("ALERT_RELAY_SUCCEEDED_RETENTION", 48*time.Hour)
+	if err != nil {
+		return nil, err
+	}
+	deadRetention, err := envDuration("ALERT_RELAY_DEAD_RETENTION", 168*time.Hour)
+	if err != nil {
+		return nil, err
+	}
+	encryptionEnabled, err := envBool("ALERT_RELAY_ENCRYPTION_ENABLED", true)
+	if err != nil {
+		return nil, err
+	}
+	activeKeyID := envString("ALERT_RELAY_ACTIVE_KEY_ID", "k1")
+
+	c := Config{
+		Server: ServerConfig{
+			HTTPListen:            httpListen,
+			AdminSocket:           adminSocket,
+			CORSOrigins:           envChannels("ALERT_RELAY_CORS_ORIGINS"),
+			MaxBodyBytes:          maxBodyBytes,
+			AllowInsecureWildcard: allowWildcard,
+			TLS: TLSConfig{
+				Enabled:                tlsEnabled,
+				CertFile:               envString("ALERT_RELAY_TLS_CERT_FILE", ""),
+				KeyFile:                envString("ALERT_RELAY_TLS_KEY_FILE", ""),
+				AllowInsecureWildcard:  allowWildcard,
+				RequireTLSOnNonPrivate: true,
+			},
+			SMTP: SMTPConfig{
+				Enabled:          smtpEnabled,
+				Listen:           smtpListen,
+				Domain:           smtpDomain,
+				RequireAuth:      smtpRequireAuth,
+				AllowNoAuthCIDRs: smtpCIDRs,
+				AliasRoutes:      smtpAliases,
+			},
+		},
+		Storage: StorageConfig{
+			DBPath:             envString("ALERT_RELAY_DB_PATH", "/data/alert-relay.db"),
+			MaxDBBytes:         dbMax,
+			EventTTL:           eventTTL,
+			SucceededRetention: succeededRetention,
+			DeadRetention:      deadRetention,
+			Encryption: EncryptionConfig{
+				Enabled:     encryptionEnabled,
+				ActiveKeyID: activeKeyID,
+				KeyEnv:      "ALERT_RELAY_MASTER_KEY",
+				KeyFile:     envString("ALERT_RELAY_MASTER_KEY_FILE", ""),
+				Keys:        map[string]KeyConfig{},
+			},
+		},
+		Sources: []SourceConfig{{
+			Name:            "generic",
+			TokenEnv:        "SOURCE_API_TOKEN",
+			TokenFile:       envString("SOURCE_API_TOKEN_FILE", ""),
+			HMACSecretEnv:   "SOURCE_HMAC_SECRET",
+			HMACSecretFile:  envString("SOURCE_HMAC_SECRET_FILE", ""),
+			AllowedRoutes:   []string{"default"},
+			DefaultRoute:    "default",
+			SMTPUsername:    envString("ALERT_RELAY_SMTP_USERNAME", "relay"),
+			SMTPPasswordEnv: smtpPasswordEnv,
+			RateLimit:       RateLimitConfig{},
+			DedupWindow:     0,
+		}},
+		Channels: map[string]ChannelConfig{},
+		Routes:   map[string]RouteConfig{},
+	}
+	c.Storage.Encryption.set = true
+	if prevID, ok := envValue("ALERT_RELAY_PREV_KEY_ID"); ok {
+		prevEnv := "ALERT_RELAY_PREV_MASTER_KEY"
+		prevFile := envString("ALERT_RELAY_PREV_MASTER_KEY_FILE", "")
+		if _, envSet := envValue(prevEnv); envSet || prevFile != "" {
+			c.Storage.Encryption.Keys[prevID] = KeyConfig{Env: prevEnv, File: prevFile}
+		}
+	}
+	burst, err := envInt("SOURCE_RATE_BURST", 30)
+	if err != nil {
+		return nil, err
+	}
+	perMinute, err := envInt("SOURCE_RATE_PER_MINUTE", 120)
+	if err != nil {
+		return nil, err
+	}
+	c.Sources[0].RateLimit = RateLimitConfig{Burst: burst, PerMinute: perMinute}
+	c.Sources[0].DedupWindow, err = envDuration("SOURCE_DEDUP_WINDOW", 0)
+	if err != nil {
+		return nil, err
+	}
+	if smtpEnabled && !smtpRequireAuth {
+		c.Sources = append(c.Sources, SourceConfig{Name: "smtp-local", AllowedRoutes: []string{"default"}})
+	}
+
+	if host, ok := envValue("SMTP_HOST"); ok {
+		port, parseErr := envInt("SMTP_PORT", 465)
+		if parseErr != nil {
+			return nil, parseErr
+		}
+		tlsMode := envString("SMTP_TLS_MODE", "")
+		if tlsMode == "" {
+			tlsMode = "starttls"
+			if port == 465 {
+				tlsMode = "ssl"
+			}
+		}
+		from := envString("SMTP_FROM", envString("SMTP_USERNAME", ""))
+		to := envChannels("SMTP_TO")
+		if len(to) == 0 && from != "" {
+			to = []string{from}
+		}
+		timeout, parseErr := envDuration("SMTP_TIMEOUT", 15*time.Second)
+		if parseErr != nil {
+			return nil, parseErr
+		}
+		allowPlaintext, parseErr := envBool("SMTP_ALLOW_INSECURE_PLAINTEXT", false)
+		if parseErr != nil {
+			return nil, parseErr
+		}
+		skipVerify, parseErr := envBool("SMTP_INSECURE_SKIP_VERIFY", false)
+		if parseErr != nil {
+			return nil, parseErr
+		}
+		c.Channels["smtp"] = ChannelConfig{Type: "smtp", Host: host, Port: port, TLSMode: strings.ToLower(tlsMode), UsernameEnv: "SMTP_USERNAME", PasswordEnv: "SMTP_PASSWORD", From: from, To: to, Timeout: timeout, AllowInsecurePlaintext: allowPlaintext, InsecureSkipVerify: skipVerify}
+	}
+	if _, tokenOK := envValue("TELEGRAM_BOT_TOKEN"); tokenOK {
+		if _, chatOK := envValue("TELEGRAM_CHAT_ID"); chatOK {
+			allowHTTP, parseErr := envBool("TELEGRAM_ALLOW_INSECURE_HTTP", false)
+			if parseErr != nil {
+				return nil, parseErr
+			}
+			c.Channels["telegram"] = ChannelConfig{Type: "telegram", BotTokenEnv: "TELEGRAM_BOT_TOKEN", ChatIDEnv: "TELEGRAM_CHAT_ID", APIBase: envString("TELEGRAM_API_BASE", ""), AllowInsecureHTTP: allowHTTP}
+		}
+	}
+	if barkURL, ok := envValue("BARK_URL"); ok {
+		allowHTTP, parseErr := envBool("BARK_ALLOW_INSECURE_HTTP", false)
+		if parseErr != nil {
+			return nil, parseErr
+		}
+		c.Channels["bark"] = ChannelConfig{Type: "bark", URL: barkURL, Group: envString("BARK_GROUP", "alert-relay"), AllowInsecureHTTP: allowHTTP}
+	}
+	if webhookURL, ok := envValue("WEBHOOK_URL"); ok {
+		allowHTTP, parseErr := envBool("WEBHOOK_ALLOW_INSECURE_HTTP", false)
+		if parseErr != nil {
+			return nil, parseErr
+		}
+		c.Channels["webhook"] = ChannelConfig{Type: "webhook", URL: webhookURL, BodyTemplate: envString("WEBHOOK_BODY_TEMPLATE", ""), AllowInsecureHTTP: allowHTTP}
+	}
+	if len(c.Channels) == 0 {
+		return nil, errors.New("at least one outbound channel must be configured via SMTP_HOST, TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID, BARK_URL, or WEBHOOK_URL")
+	}
+	defaultChannels := envChannels("ALERT_RELAY_DEFAULT_CHANNELS")
+	if len(defaultChannels) == 0 {
+		for name := range c.Channels {
+			defaultChannels = append(defaultChannels, name)
+		}
+		sort.Strings(defaultChannels)
+	}
+	criticalChannels := envChannels("ALERT_RELAY_CRITICAL_CHANNELS")
+	defaultRule := RouteConfig{FieldMap: FieldMap{Title: "title", Body: "body", Severity: "severity", Host: "host", Tags: "tags"}, Rules: []RouteRule{{Channels: defaultChannels}}}
+	if len(criticalChannels) > 0 {
+		defaultRule.Rules = append(defaultRule.Rules, RouteRule{Severities: []string{"critical"}, Channels: criticalChannels})
+	}
+	c.Routes["default"] = defaultRule
+
+	r := &RuntimeConfig{Config: c}
+	if err := r.resolveSecrets(); err != nil {
+		return nil, err
+	}
+	hasIngress := smtpPasswordSet
+	for _, source := range r.Sources {
+		if source.HasTokenHash || source.SMTPPassword != "" {
+			hasIngress = true
+			break
+		}
+	}
+	if !hasIngress && !(smtpEnabled && !smtpRequireAuth && len(smtpCIDRs) > 0) {
+		return nil, errors.New("at least one ingress credential is required: SOURCE_API_TOKEN, SMTP_IN_PASSWORD/ALERT_RELAY_SMTP_PASSWORD, or SMTP no-auth CIDRs with require_auth=false")
+	}
+	if err := r.Validate(); err != nil {
+		return nil, err
+	}
+	return r, nil
+}
+
 // Load is an alias for LoadYAML.
 func Load(data []byte, strict ...bool) (*RuntimeConfig, error) { return LoadYAML(data, strict...) }
 
@@ -560,6 +929,11 @@ func NewManager(initial *RuntimeConfig) *Manager {
 	return m
 }
 func (m *Manager) Snapshot() *RuntimeConfig { return m.current.Load() }
+func (m *Manager) Publish(next *RuntimeConfig) {
+	if next != nil {
+		m.current.Store(next)
+	}
+}
 func (m *Manager) Reload(data []byte, strict ...bool) error {
 	next, err := LoadYAML(data, strict...)
 	if err != nil {

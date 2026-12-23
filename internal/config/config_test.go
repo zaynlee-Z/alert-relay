@@ -5,7 +5,27 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	arc "github.com/zaynlee-Z/alert-relay/internal/crypto"
 )
+
+func envOnly(t *testing.T, values map[string]string) {
+	t.Helper()
+	previous := os.Environ()
+	os.Clearenv()
+	for key, value := range values {
+		if err := os.Setenv(key, value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() {
+		os.Clearenv()
+		for _, item := range previous {
+			parts := strings.SplitN(item, "=", 2)
+			_ = os.Setenv(parts[0], parts[1])
+		}
+	})
+}
 
 func validYAML(keyEnv string) string {
 	return "server:\n" +
@@ -73,5 +93,133 @@ func TestSecretFileAndReloadRollback(t *testing.T) {
 	}
 	if m.Snapshot() != old {
 		t.Fatal("failed reload changed snapshot")
+	}
+}
+
+func TestLoadFromEnvSMTPOnly(t *testing.T) {
+	key, err := arc.Keygen()
+	if err != nil {
+		t.Fatal(err)
+	}
+	envOnly(t, map[string]string{
+		"ALERT_RELAY_MASTER_KEY": key,
+		"SOURCE_API_TOKEN":       "api-token",
+		"SMTP_HOST":              "smtp.example.test",
+		"SMTP_USERNAME":          "relay@example.test",
+		"SMTP_PASSWORD":          "outbound-password",
+		"SMTP_FROM":              "relay@example.test",
+		"SMTP_TO":                "ops@example.test",
+		"SMTP_IN_PASSWORD":       "inbound-password",
+	})
+	cfg, err := LoadFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Server.SMTP.Enabled || cfg.Server.SMTP.Listen != "0.0.0.0:2525" {
+		t.Fatalf("unexpected SMTP ingress config: %+v", cfg.Server.SMTP)
+	}
+	if cfg.Sources[0].SMTPUsername != "relay" || cfg.Sources[0].SMTPPassword != "inbound-password" {
+		t.Fatalf("unexpected SMTP source credentials: %+v", cfg.Sources[0])
+	}
+	if cfg.Channels["smtp"].TLSMode != "ssl" || cfg.Channels["smtp"].Port != 465 {
+		t.Fatalf("unexpected SMTP channel: %+v", cfg.Channels["smtp"])
+	}
+	if cfg.Channels["smtp"].From != "relay@example.test" || len(cfg.Channels["smtp"].To) != 1 {
+		t.Fatalf("SMTP addresses were not resolved: %+v", cfg.Channels["smtp"])
+	}
+}
+
+func TestLoadFromEnvMultiChannelAndRotation(t *testing.T) {
+	key, err := arc.Keygen()
+	if err != nil {
+		t.Fatal(err)
+	}
+	previousKey, err := arc.Keygen()
+	if err != nil {
+		t.Fatal(err)
+	}
+	envOnly(t, map[string]string{
+		"ALERT_RELAY_MASTER_KEY":        key,
+		"ALERT_RELAY_PREV_KEY_ID":       "k0",
+		"ALERT_RELAY_PREV_MASTER_KEY":   previousKey,
+		"SOURCE_API_TOKEN":              "api-token",
+		"SMTP_HOST":                     "smtp.example.test",
+		"SMTP_PORT":                     "587",
+		"TELEGRAM_BOT_TOKEN":            "bot",
+		"TELEGRAM_CHAT_ID":              "123",
+		"BARK_URL":                      "https://bark.example.test/push",
+		"ALERT_RELAY_DEFAULT_CHANNELS":  "bark,smtp",
+		"ALERT_RELAY_CRITICAL_CHANNELS": "telegram",
+	})
+	cfg, err := LoadFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Channels["smtp"].TLSMode != "starttls" {
+		t.Fatalf("expected STARTTLS for port 587, got %q", cfg.Channels["smtp"].TLSMode)
+	}
+	if cfg.Keyring == nil || cfg.Keyring.ActiveKeyID() != "k1" {
+		t.Fatalf("expected active and previous keys in keyring")
+	}
+	rules := cfg.Routes["default"].Rules
+	if len(rules) != 2 || strings.Join(rules[0].Channels, ",") != "bark,smtp" || strings.Join(rules[1].Channels, ",") != "telegram" {
+		t.Fatalf("unexpected routing rules: %+v", rules)
+	}
+}
+
+func TestLoadFromEnvErrors(t *testing.T) {
+	key, err := arc.Keygen()
+	if err != nil {
+		t.Fatal(err)
+	}
+	envOnly(t, map[string]string{"ALERT_RELAY_MASTER_KEY": key, "SOURCE_API_TOKEN": "token"})
+	if _, err := LoadFromEnv(); err == nil || !strings.Contains(err.Error(), "outbound channel") {
+		t.Fatalf("expected missing channel error, got %v", err)
+	}
+	envOnly(t, map[string]string{"ALERT_RELAY_MASTER_KEY": key, "WEBHOOK_URL": "https://hook.example.test"})
+	if _, err := LoadFromEnv(); err == nil || !strings.Contains(err.Error(), "ingress credential") {
+		t.Fatalf("expected missing ingress credential error, got %v", err)
+	}
+}
+
+func TestYAMLChannelEnvironmentReferences(t *testing.T) {
+	envOnly(t, map[string]string{
+		"SRC_TOKEN": "token",
+		"SMTP_HOST": "smtp.example.test",
+		"SMTP_PORT": "2525",
+		"SMTP_TLS":  "starttls",
+		"SMTP_FROM": "from@example.test",
+		"SMTP_TO":   "one@example.test, two@example.test",
+	})
+	yamlData := `server:
+  http_listen: 127.0.0.1:8080
+storage:
+  encryption:
+    enabled: false
+sources:
+  - name: src
+    token_env: SRC_TOKEN
+    allowed_routes: [default]
+routes:
+  default:
+    rules:
+      - channels: [smtp]
+channels:
+  smtp:
+    type: smtp
+    host_env: SMTP_HOST
+    port_env: SMTP_PORT
+    tls_mode_env: SMTP_TLS
+    from_env: SMTP_FROM
+    to_env: SMTP_TO
+    allow_insecure_plaintext: true
+`
+	cfg, err := LoadYAML([]byte(yamlData))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch := cfg.Channels["smtp"]
+	if ch.Host != "smtp.example.test" || ch.Port != 2525 || ch.TLSMode != "starttls" || ch.From != "from@example.test" || strings.Join(ch.To, ",") != "one@example.test,two@example.test" {
+		t.Fatalf("environment references were not resolved: %+v", ch)
 	}
 }

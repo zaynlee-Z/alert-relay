@@ -4,9 +4,20 @@ alert-relay is a small Go notification relay. HTTP and SMTP ingress normalize in
 
 ## Quick start
 
+The default deployment uses environment variables and does not require a `config.yaml` file.
+
+```sh
+cp deploy/.env.example deploy/.env
+# Set ALERT_RELAY_MASTER_KEY, SOURCE_API_TOKEN, SMTP_IN_PASSWORD, and an outbound channel.
+docker compose -f deploy/docker-compose.yaml up -d
+```
+
+For a local binary, export the same variables from `deploy/.env` and run `./alert-relay validate` followed by `./alert-relay serve`. The command auto-detects `ALERT_RELAY_CONFIG` or `/config/config.yaml` before falling back to pure environment mode.
+
+Advanced deployments can mount a YAML file for multiple sources and routes.
+
 ```sh
 go build ./cmd/alert-relay
-export ALERT_RELAY_MASTER_KEY="$(./alert-relay keygen | cut -d= -f2-)"
 cp deploy/config.example.yaml config.yaml
 ./alert-relay validate -config config.yaml
 ./alert-relay serve -config config.yaml
