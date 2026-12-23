@@ -1,0 +1,317 @@
+package main
+
+import (
+	"context"
+	"crypto/tls"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/zaynlee-Z/alert-relay/internal/admin"
+	"github.com/zaynlee-Z/alert-relay/internal/config"
+	arc "github.com/zaynlee-Z/alert-relay/internal/crypto"
+	"github.com/zaynlee-Z/alert-relay/internal/ingress/httpapi"
+	"github.com/zaynlee-Z/alert-relay/internal/ingress/smtpin"
+	"github.com/zaynlee-Z/alert-relay/internal/policy"
+	"github.com/zaynlee-Z/alert-relay/internal/store"
+	"github.com/zaynlee-Z/alert-relay/internal/worker"
+)
+
+var version = "dev"
+var commit = "unknown"
+
+func main() {
+	if len(os.Args) < 2 {
+		usage()
+		os.Exit(2)
+	}
+	var err error
+	switch os.Args[1] {
+	case "serve":
+		err = serve(os.Args[2:])
+	case "validate":
+		err = validate(os.Args[2:])
+	case "keygen":
+		err = keygen()
+	case "rekey":
+		err = rekey(os.Args[2:])
+	case "ctl":
+		err = ctl(os.Args[2:])
+	case "version":
+		fmt.Printf("alert-relay %s (%s)\n", version, commit)
+	default:
+		usage()
+		os.Exit(2)
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+
+func usage() { fmt.Fprintln(os.Stderr, "usage: alert-relay <serve|validate|keygen|rekey|ctl|version>") }
+
+func load(path string) (*config.RuntimeConfig, error) {
+	if path == "" {
+		return nil, fmt.Errorf("-config is required")
+	}
+	cfg, err := config.LoadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.Storage.DBPath == "" {
+		cfg.Storage.DBPath = "/data/alert-relay.db"
+	}
+	if cfg.Server.AdminSocket == "" {
+		cfg.Server.AdminSocket = "/data/admin.sock"
+	}
+	return cfg, nil
+}
+
+func validate(args []string) error {
+	f := flag.NewFlagSet("validate", flag.ContinueOnError)
+	path := f.String("config", "", "configuration path")
+	if err := f.Parse(args); err != nil {
+		return err
+	}
+	cfg, err := load(*path)
+	if err != nil {
+		return err
+	}
+	b, err := json.MarshalIndent(cfg.RedactedSummary(), "", "  ")
+	if err != nil {
+		return err
+	}
+	fmt.Println(string(b))
+	return nil
+}
+
+func keygen() error {
+	k, err := arc.Keygen()
+	if err == nil {
+		fmt.Println("ALERT_RELAY_MASTER_KEY=" + k)
+	}
+	return err
+}
+
+func rekey(args []string) error {
+	f := flag.NewFlagSet("rekey", flag.ContinueOnError)
+	path := f.String("config", "", "configuration path")
+	if err := f.Parse(args); err != nil {
+		return err
+	}
+	cfg, err := load(*path)
+	if err != nil {
+		return err
+	}
+	st, err := store.Open(cfg.Storage.DBPath, cfg.Keyring, cfg.Storage.MaxDBBytes)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	if cfg.Keyring == nil {
+		return fmt.Errorf("encryption is not enabled")
+	}
+	res, err := st.Rekey(context.Background(), cfg.Keyring)
+	if err != nil {
+		return err
+	}
+	return json.NewEncoder(os.Stdout).Encode(res)
+}
+
+func serve(args []string) error {
+	f := flag.NewFlagSet("serve", flag.ContinueOnError)
+	path := f.String("config", "", "configuration path")
+	if err := f.Parse(args); err != nil {
+		return err
+	}
+	cfg, err := load(*path)
+	if err != nil {
+		return err
+	}
+	manager := config.NewManager(cfg)
+	st, err := store.Open(cfg.Storage.DBPath, cfg.Keyring, cfg.Storage.MaxDBBytes)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	lim := policy.NewRateLimiter()
+	pool, err := worker.NewPool(cfg, st)
+	if err != nil {
+		return err
+	}
+	pool.Start()
+	defer pool.Stop(context.Background())
+	api := httpapi.NewServer(cfg, st, lim, pool.Wake)
+	api.SetBreakerProbe(pool.BreakerOpen)
+	httpSrv := &http.Server{Addr: cfg.Server.HTTPListen, Handler: api}
+	var httpLn net.Listener
+	if cfg.Server.TLS.Enabled {
+		tc, e := httpapi.TLSConfig(cfg.Server.TLS)
+		if e != nil {
+			return e
+		}
+		httpLn, e = net.Listen("tcp", cfg.Server.HTTPListen)
+		if e != nil {
+			return e
+		}
+		httpLn = tls.NewListener(httpLn, tc)
+		go func() { _ = httpSrv.Serve(httpLn) }()
+	} else {
+		httpLn, err = net.Listen("tcp", cfg.Server.HTTPListen)
+		if err != nil {
+			return err
+		}
+		go func() { _ = httpSrv.Serve(httpLn) }()
+	}
+	adm := admin.NewServer(cfg, st, pool, pool.Wake, version)
+	if err = adm.Start(); err != nil {
+		_ = httpLn.Close()
+		return err
+	}
+	defer adm.Close(context.Background())
+	var smtpSrv *smtpin.Server
+	if cfg.Server.SMTP.Enabled {
+		smtpSrv = smtpin.NewServer(cfg, st, lim, pool.Wake)
+		if err := smtpSrv.Start(); err != nil {
+			_ = httpLn.Close()
+			return err
+		}
+		defer smtpSrv.Close()
+	}
+	sig := make(chan os.Signal, 2)
+	signal.Notify(sig, syscall.SIGHUP, syscall.SIGTERM, syscall.SIGINT)
+	defer signal.Stop(sig)
+	for {
+		switch <-sig {
+		case syscall.SIGHUP:
+			if e := manager.ReloadFile(*path); e == nil {
+				next := manager.Snapshot()
+				if e = pool.Reload(next); e == nil {
+					cfg = next
+				}
+			}
+		case syscall.SIGTERM, syscall.SIGINT:
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			_ = httpSrv.Shutdown(ctx)
+			if smtpSrv != nil {
+				_ = smtpSrv.Close()
+			}
+			_ = adm.Close(ctx)
+			_ = pool.Stop(ctx)
+			_, _ = st.RawDB().ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)")
+			return nil
+		}
+	}
+}
+
+func ctl(args []string) error {
+	socket := "/data/admin.sock"
+	parts := make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		if args[i] == "-socket" || args[i] == "--socket" {
+			if i+1 >= len(args) {
+				return fmt.Errorf("-socket requires a value")
+			}
+			socket = args[i+1]
+			i++
+			continue
+		}
+		parts = append(parts, args[i])
+	}
+	if len(parts) == 0 {
+		return fmt.Errorf("ctl command is required")
+	}
+	c := admin.NewUnixClient(socket)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	method, path := "GET", "/admin/v1/status"
+	var body any
+	switch parts[0] {
+	case "status":
+	case "queue":
+		if len(parts) < 2 {
+			return fmt.Errorf("queue subcommand is required")
+		}
+		switch parts[1] {
+		case "list":
+			path = "/admin/v1/queue"
+			params := []string{}
+			for _, p := range parts[2:] {
+				kv := strings.SplitN(strings.TrimLeft(p, "-"), "=", 2)
+				if len(kv) == 2 {
+					params = append(params, kv[0]+"="+kv[1])
+				}
+			}
+			if len(params) > 0 {
+				path += "?" + strings.Join(params, "&")
+			}
+		case "show":
+			if len(parts) < 3 {
+				return fmt.Errorf("delivery id is required")
+			}
+			path = "/admin/v1/queue?delivery_id=" + parts[2]
+		case "retry":
+			if len(parts) < 3 {
+				return fmt.Errorf("delivery id is required")
+			}
+			method = "POST"
+			path = "/admin/v1/queue/" + parts[2] + "/retry"
+		case "purge":
+			method, path = "POST", "/admin/v1/queue/purge"
+		default:
+			return fmt.Errorf("unknown queue command")
+		}
+	case "queue-purge", "purge":
+		method, path = "POST", "/admin/v1/queue/purge"
+	case "replay":
+		if len(parts) < 2 {
+			return fmt.Errorf("event id is required")
+		}
+		method, path = "POST", "/admin/v1/events/"+parts[1]+"/replay"
+		for _, p := range parts[2:] {
+			kv := strings.SplitN(strings.TrimLeft(p, "-"), "=", 2)
+			if len(kv) == 2 && kv[0] == "channels" {
+				body = map[string][]string{"channels": strings.Split(kv[1], ",")}
+			}
+		}
+	case "test":
+		method, path = "POST", "/admin/v1/test"
+		body = map[string]string{}
+		for i := 1; i < len(parts); i++ {
+			p := parts[i]
+			if strings.HasPrefix(p, "-") && !strings.Contains(p, "=") {
+				key := strings.TrimLeft(p, "-")
+				if i+1 < len(parts) && !strings.HasPrefix(parts[i+1], "-") {
+					body.(map[string]string)[key] = parts[i+1]
+					i++
+				}
+				continue
+			}
+			kv := strings.SplitN(p, "=", 2)
+			if len(kv) == 2 {
+				body.(map[string]string)[kv[0]] = kv[1]
+			}
+		}
+	default:
+		return fmt.Errorf("unknown ctl command %q", parts[0])
+	}
+	v, status, err := c.Request(ctx, method, path, body)
+	if err != nil {
+		return err
+	}
+	if status >= 300 {
+		return fmt.Errorf("admin API returned %d: %v", status, v)
+	}
+	b, _ := json.MarshalIndent(v, "", "  ")
+	fmt.Println(string(b))
+	return nil
+}

@@ -1,0 +1,8 @@
+/alert-relay
+/bin/
+/coverage.out
+*.db
+*.db-shm
+*.db-wal
+.env
+dist/

@@ -1,0 +1,31 @@
+services:
+  alert-relay:
+    build:
+      context: ..
+    container_name: alert-relay
+    image: ${ALERT_RELAY_IMAGE:-ghcr.io/zaynlee-z/alert-relay:latest}
+    user: "65532:65532"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 128
+    mem_limit: 64m
+    ports:
+      - "127.0.0.1:${ALERT_RELAY_HTTP_PORT:-18080}:8080/tcp"
+      - "127.0.0.1:${ALERT_RELAY_SMTP_PORT:-12525}:2525/tcp"
+    volumes:
+      - ./config.yaml:/config/config.yaml:ro
+      - alert-relay-data:/data
+    env_file:
+      - .env
+    networks:
+      - net_core
+
+volumes:
+  alert-relay-data:
+
+networks:
+  # Create this shared network with `docker network create net_core`.
+  # For standalone use, remove `external` and set `name: net_core`.
+  net_core:
+    external: true

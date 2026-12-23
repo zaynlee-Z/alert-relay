@@ -1,0 +1,78 @@
+server:
+  http_listen: 0.0.0.0:8080
+  admin_socket: /data/admin.sock
+  max_body_bytes: 32768
+  tls:
+    enabled: false
+    cert_file: /config/tls/cert.pem
+    key_file: /config/tls/key.pem
+    require_tls_on_non_private: true
+    allow_insecure_wildcard: true
+  smtp:
+    enabled: true
+    listen: 0.0.0.0:2525
+    domain: alert-relay.local
+    require_auth: true
+    allow_no_auth_cidrs: [127.0.0.1/32, "::1/128"]
+    alias_routes:
+      default@alert-relay.local: default
+    max_message_bytes: 262144
+    max_body_bytes: 32768
+    max_recipients: 10
+storage:
+  db_path: /data/alert-relay.db
+  max_db_bytes: 4194304
+  event_ttl: 24h
+  succeeded_retention: 48h
+  dead_retention: 168h
+  encryption:
+    enabled: true
+    active_key_id: k1
+    key_env: ALERT_RELAY_MASTER_KEY
+sources:
+  - name: generic
+    token_env: SOURCE_API_TOKEN
+    allowed_routes: [default]
+    default_route: default
+    rate_limit:
+      burst: 30
+      per_minute: 120
+channels:
+  telegram:
+    type: telegram
+    timeout: 10s
+    max_concurrency: 2
+    bot_token_env: TELEGRAM_BOT_TOKEN
+    chat_id_env: TELEGRAM_CHAT_ID
+  bark:
+    type: bark
+    timeout: 10s
+    url_env: BARK_URL
+    group: alert-relay
+  webhook:
+    type: webhook
+    timeout: 10s
+    url_env: WEBHOOK_URL
+    headers:
+      X-Integration: alert-relay
+  smtp:
+    type: smtp
+    host: smtp.example.invalid
+    port: 587
+    tls_mode: starttls
+    username_env: SMTP_USERNAME
+    password_env: SMTP_PASSWORD
+    from: alerts@example.invalid
+    to: [ops@example.invalid]
+routes:
+  default:
+    field_map:
+      title: title
+      body: body
+      severity: severity
+      host: host
+      tags: tags
+    rules:
+      - channels: [telegram, webhook]
+      - severities: [critical]
+        channels: [smtp]
