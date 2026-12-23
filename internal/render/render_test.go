@@ -197,15 +197,64 @@ func TestFormatTimeUTCUsesExplicitOffsets(t *testing.T) {
 	}
 }
 
-func TestCompactFactsStayAlertAndFillStrip(t *testing.T) {
+func TestCompactFactsKeepIPRowCompact(t *testing.T) {
 	e := model.Event{EventID: "ssh-1", Source: "vpskit", Route: "alerts", ReceivedAt: time.Date(2026, 12, 24, 0, 11, 19, 0, time.UTC), Payload: model.Payload{Title: "SSH login", Host: "hk-edge-01", Body: "source 192.0.2.1 service ssh.service"}}
 	v := BuildViewModel(e, DefaultOptions())
 	if v.Layout != LayoutAlert {
 		t.Fatalf("compact facts layout=%s", v.Layout)
 	}
 	facts := buildStripFacts(v)
-	if len(facts) != 3 || facts[0].Label != "Source IP" || facts[1].Label != "Service" || facts[2].Label != "主机" || facts[2].Value != "hk-edge-01" {
+	if len(facts) != 2 || facts[0].Label != "Source IP" || facts[1].Label != "Service" {
 		t.Fatalf("strip facts=%+v", facts)
+	}
+}
+
+func TestIPFactsStayOnOneUnwrappedTwoColumnRow(t *testing.T) {
+	e := model.Event{EventID: "ip-1", Severity: model.SeverityWarning, ReceivedAt: time.Date(2026, 12, 24, 0, 11, 19, 0, time.UTC), Payload: model.Payload{Title: "Probe failed", Body: "最后活跃 IP: 198.51.100.42\n探测返回: HTTP 502"}}
+	v := BuildViewModel(e, DefaultOptions())
+	if got := buildStripFacts(v); len(got) != 2 {
+		t.Fatalf("IP facts were padded: %+v", got)
+	}
+	_, _, body := RenderEmail(e)
+	if strings.Count(body, `white-space:nowrap;text-align:center;padding:2px 8px;`) != 2 || strings.Contains(body, "主机:") {
+		t.Fatalf("IP strip row=%q", body)
+	}
+}
+
+func TestShortFactsFillTimeOnOneRow(t *testing.T) {
+	e := model.Event{EventID: "short-1", Source: "komari", ReceivedAt: time.Date(2026, 12, 24, 0, 11, 19, 0, time.UTC), Payload: model.Payload{Title: "Test", Body: "Event: Test\nServer: komari"}}
+	v := BuildViewModel(e, DefaultOptions())
+	facts := buildStripFacts(v)
+	if len(facts) != 3 || facts[2].Label != "时间" {
+		t.Fatalf("short facts=%+v", facts)
+	}
+	_, _, body := RenderEmail(e)
+	if strings.Count(body, `white-space:nowrap;text-align:center;padding:2px 8px;`) != 3 || strings.Count(body, `table-layout:auto;`) < 1 {
+		t.Fatalf("short strip row=%q", body)
+	}
+}
+
+func TestLongFactsPackRowsWithoutBreakingKeyValuePairs(t *testing.T) {
+	e := model.Event{EventID: "long-1", ReceivedAt: time.Date(2026, 12, 24, 0, 11, 19, 0, time.UTC), Payload: model.Payload{Title: "Facts", Body: "Region: ap-east-1\nStatus: degraded\nEndpoint: api.internal.example"}}
+	v := BuildViewModel(e, DefaultOptions())
+	if got := packStripRows(buildStripFacts(v), 48); len(got) != 2 {
+		t.Fatalf("packed rows=%+v", got)
+	}
+	_, _, body := RenderEmail(e)
+	if strings.Count(body, `table-layout:auto;`) < 2 || strings.Count(body, `white-space:nowrap;text-align:center;padding:2px 8px;`) != 3 {
+		t.Fatalf("overflow strip=%q", body)
+	}
+}
+
+func TestDigestItemsUseColoredBarsWithoutStrip(t *testing.T) {
+	e := model.Event{EventID: "patrol-1", Severity: model.SeverityCritical, ReceivedAt: time.Date(2026, 12, 24, 0, 11, 19, 0, time.UTC), Payload: model.Payload{Title: "vpskit patrol", Body: "[critical] Disk: 95%\n[warning] Load: 8\nRecovered: network healthy"}}
+	v := BuildViewModel(e, DefaultOptions())
+	if v.Layout != LayoutDigest {
+		t.Fatalf("layout=%s", v.Layout)
+	}
+	_, _, body := RenderEmail(e)
+	if strings.Contains(body, `class="ar-strip"`) || strings.Count(body, `border-left:3px solid`) < 3 || !strings.Contains(body, `margin-top:16px;text-align:left;`) || !strings.Contains(body, `background:#F8FAFC;border-radius:0 7px 7px 0;padding:10px 14px;margin-bottom:8px;`) {
+		t.Fatalf("digest styling=%q", body)
 	}
 }
 

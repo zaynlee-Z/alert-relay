@@ -3,6 +3,7 @@ package render
 import (
 	"fmt"
 	"html"
+	"net"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -37,6 +38,9 @@ func OptionsFromConfig(c config.RenderConfig) Options {
 }
 
 func buildStripFacts(v ViewModel) []model.Field {
+	if v.Layout == LayoutDigest {
+		return nil
+	}
 	out := make([]model.Field, 0, 3)
 	seen := func(label string) bool {
 		label = strings.ToLower(strings.TrimSpace(label))
@@ -58,6 +62,7 @@ func buildStripFacts(v ViewModel) []model.Field {
 	for _, f := range v.Facts {
 		appendFact(f)
 	}
+	wideStrip := len(out) >= 2 && (hasIPFact(out) || stripFactsContentUnits(out) >= 30)
 	keyIn := func(keys ...string) bool {
 		for _, key := range keys {
 			if seen(key) {
@@ -74,16 +79,92 @@ func buildStripFacts(v ViewModel) []model.Field {
 		}
 		return false
 	}
-	if len(out) < 3 && v.Host != "" && !keyIn("host", "server", "node", "主机", "节点", "服务器") && !valueEquals(v.Host) {
-		appendFact(model.Field{Label: v.Locale.HostLabel, Value: v.Host, Monospace: true})
-	}
-	if len(out) < 3 && v.ShortTime != "" && !keyIn("time", "timestamp", "时间") {
-		appendFact(model.Field{Label: v.Locale.TimeLabel, Value: v.ShortTime, Monospace: true})
-	}
-	if len(out) < 3 && v.Source != "" && !keyIn("source", "来源") && !valueEquals(v.Source) {
-		appendFact(model.Field{Label: v.Locale.SourceLabel, Value: v.Source, Monospace: true})
+	for _, candidate := range []model.Field{
+		{Label: v.Locale.HostLabel, Value: v.Host, Monospace: true},
+		{Label: v.Locale.TimeLabel, Value: v.ShortTime, Monospace: true},
+		{Label: v.Locale.SourceLabel, Value: v.Source, Monospace: true},
+	} {
+		if len(out) >= 3 || (wideStrip && len(out) >= 2) {
+			break
+		}
+		if strings.TrimSpace(candidate.Value) == "" || (keyIn("host", "server", "node", "主机", "节点", "服务器") && strings.EqualFold(strings.TrimSpace(candidate.Label), v.Locale.HostLabel)) {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(candidate.Label), v.Locale.TimeLabel) && keyIn("time", "timestamp", "时间") {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(candidate.Label), v.Locale.SourceLabel) && (keyIn("source", "来源") || valueEquals(v.Source)) {
+			continue
+		}
+		candidateUnits := stripFactsContentUnits(append(append([]model.Field(nil), out...), candidate))
+		if len(out) >= 2 && candidateUnits > 46 {
+			continue
+		}
+		appendFact(candidate)
 	}
 	return out
+}
+
+func displayUnits(s string) int {
+	units := 0
+	for _, r := range s {
+		if r >= 0x1100 {
+			units += 2
+		} else {
+			units++
+		}
+	}
+	return units
+}
+
+func hasIPFact(facts []model.Field) bool {
+	for _, f := range facts {
+		if strings.Contains(strings.ToLower(f.Label), "ip") || net.ParseIP(strings.TrimSpace(f.Value)) != nil || ipv4RE.MatchString(f.Value) {
+			return true
+		}
+	}
+	return false
+}
+
+func stripFactUnits(f model.Field) int {
+	return displayUnits(f.Label) + 2 + displayUnits(f.Value)
+}
+
+func stripFactsUnits(facts []model.Field) int {
+	units := 0
+	for _, f := range facts {
+		units += stripFactUnits(f)
+	}
+	if len(facts) > 1 {
+		units += (len(facts) - 1) * 4
+	}
+	return units
+}
+
+func stripFactsContentUnits(facts []model.Field) int {
+	units := 0
+	for _, f := range facts {
+		units += stripFactUnits(f)
+	}
+	return units
+}
+
+func packStripRows(facts []model.Field, maxUnits int) [][]model.Field {
+	rows := make([][]model.Field, 0)
+	for _, fact := range facts {
+		if len(rows) == 0 {
+			rows = append(rows, []model.Field{fact})
+			continue
+		}
+		current := rows[len(rows)-1]
+		candidate := append(append([]model.Field(nil), current...), fact)
+		if len(current) < 3 && !(hasIPFact(candidate) && len(current) >= 2) && stripFactsUnits(candidate) <= maxUnits {
+			rows[len(rows)-1] = candidate
+			continue
+		}
+		rows = append(rows, []model.Field{fact})
+	}
+	return rows
 }
 
 type TelegramButton struct{ Text, URL, CopyText string }
@@ -247,7 +328,13 @@ func RenderEmailWithOptions(e model.Event, opts Options) (subject, plain, body s
 		}
 		label := esc(i.Title)
 		detail := esc(i.Detail)
-		if label == "" {
+		if v.Layout == LayoutDigest {
+			if label == "" {
+				items += fmt.Sprintf(`<div class="ar-item" style="background:#F8FAFC;border-radius:0 7px 7px 0;padding:10px 14px;margin-bottom:8px;border-left:3px solid %s;font-size:12.5px;font-weight:400;color:#64748B;">%s</div>`, itemAccent, detail)
+			} else {
+				items += fmt.Sprintf(`<div class="ar-item" style="background:#F8FAFC;border-radius:0 7px 7px 0;padding:10px 14px;margin-bottom:8px;border-left:3px solid %s;"><b style="font-size:15px;">%s</b><div style="font-size:12.5px;font-weight:400;color:#64748B;">%s</div></div>`, itemAccent, label, detail)
+			}
+		} else if label == "" {
 			items += fmt.Sprintf(`<div class="ar-item" style="padding:8px 10px;margin:4px 0;background:%s;border-left:3px solid %s;font-size:12.5px;font-weight:400;color:#64748B;">%s</div>`, t.Item, itemAccent, detail)
 		} else {
 			items += fmt.Sprintf(`<div class="ar-item" style="padding:8px 10px;margin:4px 0;background:%s;border-left:3px solid %s;"><b style="font-size:15px;">%s</b><div style="font-size:12.5px;font-weight:400;color:#64748B;">%s</div></div>`, t.Item, itemAccent, label, detail)
@@ -339,24 +426,27 @@ func renderEmailOpen(v ViewModel, opts Options, pre, status, logo, repeat, otp, 
 		extraSecondary = append(extraSecondary, line)
 	}
 	strip := ""
-	if len(stripFacts) > 0 || len(extraSecondary) > 0 {
-		rows := ""
-		for i := 0; i < len(stripFacts); i += 3 {
-			end := i + 3
-			if end > len(stripFacts) {
-				end = len(stripFacts)
+	if v.Layout != LayoutDigest && (len(stripFacts) > 0 || len(extraSecondary) > 0) {
+		tables := ""
+		for i, row := range packStripRows(stripFacts, 48) {
+			marginTop := 0
+			if i > 0 {
+				marginTop = 4
 			}
-			width := 100 / (end - i)
 			cells := ""
-			for _, f := range stripFacts[i:end] {
-				cells += fmt.Sprintf(`<td style="width:%d%%;text-align:center;padding:2px 6px;font-size:12.5px;line-height:1.6;color:#64748B;">%s: <strong class="ar-strip-val" style="color:#0F172A;font-family:'SFMono-Regular',Menlo,monospace;font-size:12px;font-weight:600;">%s</strong></td>`, width, esc(f.Label), esc(f.Value))
+			for _, f := range row {
+				cells += fmt.Sprintf(`<td style="white-space:nowrap;text-align:center;padding:2px 8px;font-size:12.5px;line-height:1.6;color:#64748B;">%s: <strong class="ar-strip-val" style="color:#0F172A;font-family:'SFMono-Regular',Menlo,monospace;font-size:12px;font-weight:600;white-space:nowrap;">%s</strong></td>`, esc(f.Label), esc(f.Value))
 			}
-			rows += "<tr>" + cells + "</tr>"
+			tables += fmt.Sprintf(`<table role="presentation" width="100%%" cellspacing="0" cellpadding="0" style="margin-top:%dpx;table-layout:auto;"><tr>%s</tr></table>`, marginTop, cells)
 		}
 		if len(extraSecondary) > 0 {
-			rows += fmt.Sprintf(`<tr><td colspan="3" class="ar-sub" style="padding:5px 6px 1px;text-align:center;font-size:12.5px;color:#64748B;">%s</td></tr>`, esc(strings.Join(extraSecondary, " · ")))
+			marginTop := 0
+			if len(stripFacts) > 0 {
+				marginTop = 4
+			}
+			tables += fmt.Sprintf(`<table role="presentation" width="100%%" cellspacing="0" cellpadding="0" style="margin-top:%dpx;table-layout:auto;"><tr><td colspan="3" class="ar-sub" style="white-space:nowrap;text-align:center;padding:2px 8px;font-size:12.5px;color:#64748B;">%s</td></tr></table>`, marginTop, esc(strings.Join(extraSecondary, " · ")))
 		}
-		strip = fmt.Sprintf(`<div class="ar-strip" style="margin-top:16px;background:%s;border-radius:8px;padding:8px 14px;"><table role="presentation" width="100%%" cellspacing="0" cellpadding="0">%s</table></div>`, t.Footer, rows)
+		strip = fmt.Sprintf(`<div class="ar-strip" style="margin-top:16px;background:%s;border-radius:8px;padding:8px 14px;">%s</div>`, t.Footer, tables)
 	}
 	openOTP := otp
 	if v.OTP != "" {
@@ -364,7 +454,11 @@ func renderEmailOpen(v ViewModel, opts Options, pre, status, logo, repeat, otp, 
 	}
 	openItems := ""
 	if items != "" {
-		openItems = `<div style="text-align:left;">` + items + `</div>`
+		style := "text-align:left;"
+		if v.Layout == LayoutDigest {
+			style = "margin-top:16px;text-align:left;"
+		}
+		openItems = `<div style="` + style + `">` + items + `</div>`
 	}
 	buttons := ""
 	for i, a := range v.Actions {
