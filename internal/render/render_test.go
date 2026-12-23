@@ -197,21 +197,30 @@ func TestFormatTimeUTCUsesExplicitOffsets(t *testing.T) {
 	}
 }
 
-func TestCompactFactsKeepIPRowCompact(t *testing.T) {
+func TestCompactFactsBecomeDigestItems(t *testing.T) {
 	e := model.Event{EventID: "ssh-1", Source: "vpskit", Route: "alerts", ReceivedAt: time.Date(2026, 12, 24, 0, 11, 19, 0, time.UTC), Payload: model.Payload{Title: "SSH login", Host: "hk-edge-01", Body: "source 192.0.2.1 service ssh.service"}}
 	v := BuildViewModel(e, DefaultOptions())
-	if v.Layout != LayoutAlert {
-		t.Fatalf("compact facts layout=%s", v.Layout)
+	if v.Layout != LayoutDigest || len(v.Items) != 2 {
+		t.Fatalf("compact facts view=%+v", v)
 	}
-	facts := buildStripFacts(v)
-	if len(facts) != 2 || facts[0].Label != "Source IP" || facts[1].Label != "Service" {
-		t.Fatalf("strip facts=%+v", facts)
+	if v.Items[0].Title != "Source IP" || v.Items[0].Detail != "192.0.2.1" || v.Items[1].Title != "Service" || v.Items[1].Detail != "ssh.service" {
+		t.Fatalf("digest items=%+v", v.Items)
+	}
+	if v.Items[0].Severity != model.SeverityInfo || v.Items[1].Severity != model.SeverityInfo {
+		t.Fatalf("digest item severity=%+v", v.Items)
+	}
+	_, _, body := RenderEmail(e)
+	if strings.Contains(body, `class="ar-strip"`) || strings.Count(body, `border-left:3px solid`) != 2 {
+		t.Fatalf("digest styling=%q", body)
 	}
 }
 
 func TestIPFactsStayOnOneUnwrappedTwoColumnRow(t *testing.T) {
-	e := model.Event{EventID: "ip-1", Severity: model.SeverityWarning, ReceivedAt: time.Date(2026, 12, 24, 0, 11, 19, 0, time.UTC), Payload: model.Payload{Title: "Probe failed", Body: "最后活跃 IP: 198.51.100.42\n探测返回: HTTP 502"}}
+	e := model.Event{EventID: "ip-1", Severity: model.SeverityWarning, ReceivedAt: time.Date(2026, 12, 24, 0, 11, 19, 0, time.UTC), Payload: model.Payload{Title: "Probe failed", Body: "Node probe failed\n最后活跃 IP: 198.51.100.42\n探测返回: HTTP 502"}}
 	v := BuildViewModel(e, DefaultOptions())
+	if v.Layout != LayoutAlert {
+		t.Fatalf("IP facts layout=%s", v.Layout)
+	}
 	if got := buildStripFacts(v); len(got) != 2 {
 		t.Fatalf("IP facts were padded: %+v", got)
 	}
@@ -222,8 +231,11 @@ func TestIPFactsStayOnOneUnwrappedTwoColumnRow(t *testing.T) {
 }
 
 func TestShortFactsFillTimeOnOneRow(t *testing.T) {
-	e := model.Event{EventID: "short-1", Source: "komari", ReceivedAt: time.Date(2026, 12, 24, 0, 11, 19, 0, time.UTC), Payload: model.Payload{Title: "Test", Body: "Event: Test\nServer: komari"}}
+	e := model.Event{EventID: "short-1", Source: "komari", ReceivedAt: time.Date(2026, 12, 24, 0, 11, 19, 0, time.UTC), Payload: model.Payload{Title: "Test", Body: "This is a test message from komari.\nEvent: Test\nServer: komari"}}
 	v := BuildViewModel(e, DefaultOptions())
+	if v.Layout != LayoutAlert {
+		t.Fatalf("short facts layout=%s", v.Layout)
+	}
 	facts := buildStripFacts(v)
 	if len(facts) != 3 || facts[2].Label != "时间" {
 		t.Fatalf("short facts=%+v", facts)
@@ -235,8 +247,11 @@ func TestShortFactsFillTimeOnOneRow(t *testing.T) {
 }
 
 func TestLongFactsPackRowsWithoutBreakingKeyValuePairs(t *testing.T) {
-	e := model.Event{EventID: "long-1", ReceivedAt: time.Date(2026, 12, 24, 0, 11, 19, 0, time.UTC), Payload: model.Payload{Title: "Facts", Body: "Region: ap-east-1\nStatus: degraded\nEndpoint: api.internal.example"}}
+	e := model.Event{EventID: "long-1", ReceivedAt: time.Date(2026, 12, 24, 0, 11, 19, 0, time.UTC), Payload: model.Payload{Title: "Facts", Body: "Service degraded.\nRegion: ap-east-1\nStatus: degraded\nEndpoint: api.internal.example"}}
 	v := BuildViewModel(e, DefaultOptions())
+	if v.Layout != LayoutAlert {
+		t.Fatalf("long facts layout=%s", v.Layout)
+	}
 	if got := packStripRows(buildStripFacts(v), 48); len(got) != 2 {
 		t.Fatalf("packed rows=%+v", got)
 	}

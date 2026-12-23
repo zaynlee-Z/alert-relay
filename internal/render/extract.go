@@ -296,10 +296,14 @@ func BuildViewModel(e model.Event, opts Options) ViewModel {
 	}
 	// Structured fields become digest items when the payload has no prose.
 	fieldsAsItems := false
-	if len(primary) == 0 && len(items) == 0 && len(fields) >= 4 {
+	if len(primary) == 0 && len(items) == 0 && len(fields) >= 2 {
 		fieldsAsItems = true
+		itemSeverity := p.Severity
+		if itemSeverity == "" {
+			itemSeverity = model.SeverityInfo
+		}
 		for _, f := range fields {
-			items = append(items, AlertItem{Title: f.Label, Detail: f.Value, Severity: model.SeverityInfo})
+			items = append(items, AlertItem{Title: f.Label, Detail: f.Value, Severity: itemSeverity})
 		}
 	}
 	otp := extractOTP(strings.TrimSpace(e.Payload.Title + "\n" + body))
