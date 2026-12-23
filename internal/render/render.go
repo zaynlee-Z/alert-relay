@@ -11,10 +11,10 @@ import (
 	"github.com/zaynlee-Z/alert-relay/internal/model"
 )
 
-type Options struct{ Locale, Theme, Align, Logo string }
+type Options struct{ Locale, Theme, Style, Align, Logo string }
 
 func DefaultOptions() Options {
-	return Options{Locale: "zh", Theme: "clean", Align: "smart", Logo: "auto"}
+	return Options{Locale: "zh", Theme: "apple", Style: "open", Align: "smart", Logo: "auto"}
 }
 func OptionsFromConfig(c config.RenderConfig) Options {
 	o := DefaultOptions()
@@ -24,6 +24,9 @@ func OptionsFromConfig(c config.RenderConfig) Options {
 	if c.Theme != "" {
 		o.Theme = c.Theme
 	}
+	if c.Style != "" {
+		o.Style = c.Style
+	}
 	if c.Align != "" {
 		o.Align = c.Align
 	}
@@ -31,6 +34,56 @@ func OptionsFromConfig(c config.RenderConfig) Options {
 		o.Logo = c.Logo
 	}
 	return o
+}
+
+func buildStripFacts(v ViewModel) []model.Field {
+	out := make([]model.Field, 0, 3)
+	seen := func(label string) bool {
+		label = strings.ToLower(strings.TrimSpace(label))
+		for _, f := range out {
+			if strings.ToLower(strings.TrimSpace(f.Label)) == label {
+				return true
+			}
+		}
+		return false
+	}
+	appendFact := func(f model.Field) {
+		f.Label = strings.TrimSpace(f.Label)
+		f.Value = strings.TrimSpace(f.Value)
+		if f.Label == "" || f.Value == "" || seen(f.Label) {
+			return
+		}
+		out = append(out, f)
+	}
+	for _, f := range v.Facts {
+		appendFact(f)
+	}
+	keyIn := func(keys ...string) bool {
+		for _, key := range keys {
+			if seen(key) {
+				return true
+			}
+		}
+		return false
+	}
+	valueEquals := func(value string) bool {
+		for _, f := range out {
+			if strings.EqualFold(strings.TrimSpace(f.Value), strings.TrimSpace(value)) {
+				return true
+			}
+		}
+		return false
+	}
+	if len(out) < 3 && v.Host != "" && !keyIn("host", "server", "node", "主机", "节点", "服务器") && !valueEquals(v.Host) {
+		appendFact(model.Field{Label: v.Locale.HostLabel, Value: v.Host, Monospace: true})
+	}
+	if len(out) < 3 && v.ShortTime != "" && !keyIn("time", "timestamp", "时间") {
+		appendFact(model.Field{Label: v.Locale.TimeLabel, Value: v.ShortTime, Monospace: true})
+	}
+	if len(out) < 3 && v.Source != "" && !keyIn("source", "来源") && !valueEquals(v.Source) {
+		appendFact(model.Field{Label: v.Locale.SourceLabel, Value: v.Source, Monospace: true})
+	}
+	return out
 }
 
 type TelegramButton struct{ Text, URL, CopyText string }
@@ -230,15 +283,133 @@ func RenderEmailWithOptions(e model.Event, opts Options) (subject, plain, body s
 		primaryHTML += lineHTML + " "
 	}
 	subHTML := ""
-	if sec := strings.TrimSpace(strings.Join(v.SecondaryLines, " · ")); sec != "" {
+	secondaryForCard := v.SecondaryLines
+	if v.Facts == nil && len(v.Fields) > 0 {
+		fieldLines := make(map[string]int, len(v.Fields))
+		for _, f := range v.Fields {
+			fieldLines[f.Label+": "+f.Value]++
+		}
+		secondaryForCard = make([]string, 0, len(v.SecondaryLines))
+		for _, line := range v.SecondaryLines {
+			if fieldLines[line] > 0 {
+				fieldLines[line]--
+				continue
+			}
+			secondaryForCard = append(secondaryForCard, line)
+		}
+	}
+	if sec := strings.TrimSpace(strings.Join(secondaryForCard, " · ")); sec != "" {
 		subHTML = `<div class="ar-sub" style="margin-top:10px;font-size:12.5px;font-weight:400;color:#64748B;">` + esc(sec) + `</div>`
 	}
 	buttonWrap := ""
 	if buttons != "" {
 		buttonWrap = `<table role="presentation" align="center" cellspacing="0" cellpadding="0" style="margin:18px auto 0;"><tr><td align="center">` + buttons + `</td></tr></table>`
 	}
+	style := strings.ToLower(strings.TrimSpace(opts.Style))
+	if style == "" {
+		style = "open"
+	}
+	if style == "open" {
+		body = renderEmailOpen(v, opts, pre, status, logo, repeat, otp, primaryHTML, items, pills)
+		return subject, p.String(), body
+	}
 	body = fmt.Sprintf(`<!doctype html><html><head><meta name="color-scheme" content="light dark"><style>@media (prefers-color-scheme:dark){.ar-canvas{background:%s!important}.ar-card{background:%s!important;border-color:%s!important}.ar-inner{background:%s!important;border-color:%s!important}.ar-footer{background:%s!important;border-color:%s!important;color:%s!important}.ar-title,.ar-body{color:#F8FAFC!important}.ar-sub{color:#94A3B8!important}.ar-chip,.ar-subchip{background:#1E2738!important;color:#E2E8F0!important}.ar-btn-primary{background:%s!important;color:%s!important}.ar-btn-sec{background:%s!important;border-color:%s!important;color:%s!important}.ar-otp{background:#18202E!important}.ar-item{background:#18202E!important}.ar-repeat{background:#1E2738!important;color:#CBD5E1!important;border-color:#475569!important}.ar-badge{background:%s!important;border-color:%s!important;color:%s!important}}</style></head><body class="ar-canvas" style="margin:0;padding:24px 12px;background:%s;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Arial,sans-serif;color:#111827;"><div style="display:none!important;max-height:0;overflow:hidden;opacity:0;">%s</div><table role="presentation" width="100%%" cellspacing="0" cellpadding="0"><tr><td align="center"><table class="ar-card" role="presentation" width="100%%" cellspacing="0" cellpadding="0" style="max-width:540px;background:%s;border:1px solid %s;border-radius:%s;overflow:hidden;"><tr><td style="height:4px;background:%s;"></td></tr><tr><td style="padding:10px 18px 0;text-align:right;"><span class="ar-badge" style="font-size:11px;padding:2px 8px;border-radius:10px;background:%s;border:1px solid %s;color:%s;"><span style="display:inline-block;width:5px;height:5px;border-radius:50%%;background:%s;margin-right:4px;"></span>%s</span></td></tr><tr><td style="padding:8px 20px 12px;text-align:center;">%s<h1 class="ar-title" style="font-size:%s;font-weight:700;margin:8px 0 0;color:#111827;">%s %s</h1></td></tr><tr><td style="padding:0 14px 14px;"><table class="ar-inner" role="presentation" width="100%%" cellspacing="0" cellpadding="0" style="background:%s;border:1px solid %s;border-radius:%s;overflow:hidden;"><tr><td class="ar-body" style="padding:22px 22px 20px;text-align:%s;font-size:15.5px;font-weight:600;color:#111827;">%s%s%s%s%s</td></tr><tr><td class="ar-footer" style="padding:10px 14px;text-align:center;border-top:1px solid %s;background:%s;color:%s;font-size:11.5px;">%s<div>%s</div></td></tr></table></td></tr></table></td></tr></table></body></html>`, t.DarkCanvas, t.DarkCard, t.DarkCardBorder, t.DarkInner, t.DarkInnerBorder, t.DarkFooter, t.DarkFooterBorder, t.DarkFooterText, t.DarkPrimary, t.DarkPrimaryInk, t.DarkSecondary, t.DarkSecondaryBorder, t.DarkSecondaryInk, ks.DarkBg, ks.DarkBorder, ks.DarkInk, t.Canvas, pre, t.Card, t.CardBorder, t.RadiusCard, ks.Bar, ks.Bg, ks.Border, ks.Ink, ks.Bar, status, logo, map[bool]string{true: "20px", false: "21px"}[opts.Locale == "en"], esc(v.Headline), repeat, t.Inner, t.InnerBorder, t.RadiusInner, align, otp, primaryHTML, items, subHTML, buttonWrap, t.FooterBorder, t.Footer, t.FooterText, esc(strings.Join(htmlMeta, " · ")), pills)
 	return subject, p.String(), body
+}
+
+func renderEmailOpen(v ViewModel, opts Options, pre, status, logo, repeat, otp, primaryHTML, items, pills string) string {
+	esc := html.EscapeString
+	t := v.Theme
+	ks := kindStyle(v)
+	align := "center"
+	if opts.Align == "left" || (opts.Align == "smart" && v.Layout == LayoutDigest) {
+		align = "left"
+	}
+	stripFacts := buildStripFacts(v)
+	factLines := make(map[string]int, len(v.Fields))
+	for _, f := range v.Fields {
+		factLines[f.Label+": "+f.Value]++
+	}
+	extraSecondary := make([]string, 0, len(v.SecondaryLines))
+	for _, line := range v.SecondaryLines {
+		if factLines[line] > 0 {
+			factLines[line]--
+			continue
+		}
+		extraSecondary = append(extraSecondary, line)
+	}
+	strip := ""
+	if len(stripFacts) > 0 || len(extraSecondary) > 0 {
+		rows := ""
+		for i := 0; i < len(stripFacts); i += 3 {
+			end := i + 3
+			if end > len(stripFacts) {
+				end = len(stripFacts)
+			}
+			width := 100 / (end - i)
+			cells := ""
+			for _, f := range stripFacts[i:end] {
+				cells += fmt.Sprintf(`<td style="width:%d%%;text-align:center;padding:2px 6px;font-size:12.5px;line-height:1.6;color:#64748B;">%s: <strong class="ar-strip-val" style="color:#0F172A;font-family:'SFMono-Regular',Menlo,monospace;font-size:12px;font-weight:600;">%s</strong></td>`, width, esc(f.Label), esc(f.Value))
+			}
+			rows += "<tr>" + cells + "</tr>"
+		}
+		if len(extraSecondary) > 0 {
+			rows += fmt.Sprintf(`<tr><td colspan="3" class="ar-sub" style="padding:5px 6px 1px;text-align:center;font-size:12.5px;color:#64748B;">%s</td></tr>`, esc(strings.Join(extraSecondary, " · ")))
+		}
+		strip = fmt.Sprintf(`<div class="ar-strip" style="margin-top:16px;background:%s;border-radius:8px;padding:8px 14px;"><table role="presentation" width="100%%" cellspacing="0" cellpadding="0">%s</table></div>`, t.Footer, rows)
+	}
+	openOTP := otp
+	if v.OTP != "" {
+		openOTP = fmt.Sprintf(`<div class="ar-sub" style="font-size:12px;font-weight:600;margin-top:12px;">%s</div><div class="ar-otp" style="max-width:340px;margin:16px auto 14px;border:1px dashed %s;border-radius:8px;padding:12px 10px;text-align:center;font:700 30px ui-monospace,Menlo,monospace;letter-spacing:.22em;user-select:all;">%s</div><div class="ar-sub" style="font-size:12px;font-weight:400;margin-bottom:8px;">%s</div>`, esc(v.Locale.OTPLabel), t.Accents["verification"], esc(v.OTP), esc(v.Locale.OTPHint))
+	}
+	openItems := ""
+	if items != "" {
+		openItems = `<div style="text-align:left;">` + items + `</div>`
+	}
+	buttons := ""
+	for i, a := range v.Actions {
+		cls := "ar-btn-primary"
+		bg, color, border := t.Primary, t.PrimaryInk, "none"
+		if i > 0 {
+			cls, bg, color, border = "ar-btn-sec", t.Secondary, t.SecondaryInk, "1px solid "+t.SecondaryBorder
+		}
+		buttons += fmt.Sprintf(`<a class="%s" href="%s" style="display:inline-block;padding:10px 16px;border-radius:%s;background:%s;color:%s;border:%s;text-decoration:none;font-weight:600;margin:4px;">%s</a>`, cls, esc(a.URL), t.RadiusButton, bg, color, border, esc(a.Label))
+	}
+	buttonWrap := ""
+	if buttons != "" {
+		buttonWrap = `<table role="presentation" align="center" cellspacing="0" cellpadding="0" style="margin:18px auto 0;"><tr><td align="center">` + buttons + `</td></tr></table>`
+	}
+	footerMeta := ""
+	if v.Host != "" || v.Time != "" {
+		parts := []string{}
+		if v.Host != "" {
+			parts = append(parts, `Host: <code>`+esc(v.Host)+`</code>`)
+		}
+		if v.Time != "" {
+			parts = append(parts, `Time: <code>`+esc(v.Time)+`</code>`)
+		}
+		footerMeta += `<div>` + strings.Join(parts, " · ") + `</div>`
+	}
+	if v.EventID != "" || v.Route != "" {
+		parts := []string{}
+		if v.EventID != "" {
+			parts = append(parts, `Event ID: <code>`+esc(v.EventID)+`</code>`)
+		}
+		if v.Route != "" {
+			parts = append(parts, `Route: `+esc(v.Route))
+		}
+		footerMeta += `<div>` + strings.Join(parts, " · ") + `</div>`
+	}
+	openPills := ""
+	if pills != "" {
+		openPills = `<div style="margin-bottom:7px;">` + pills + `</div>`
+	}
+	return fmt.Sprintf(`<!doctype html><html><head><meta name="color-scheme" content="light dark"><style>@media (prefers-color-scheme:dark){.ar-canvas{background:%s!important}.ar-card{background:%s!important;border-color:%s!important}.ar-footer{background:%s!important;border-color:%s!important;color:%s!important}.ar-title,.ar-body{color:#F8FAFC!important}.ar-sub{color:#94A3B8!important}.ar-chip{background:#1E2738!important;border-color:#334155!important;color:#E2E8F0!important}.ar-pill{background:%s!important;color:%s!important}.ar-btn-primary{background:%s!important;color:%s!important}.ar-btn-sec{background:%s!important;border-color:%s!important;color:%s!important}.ar-otp{background:#18202E!important}.ar-item{background:#18202E!important}.ar-repeat{background:#1E2738!important;color:#CBD5E1!important;border-color:#475569!important}.ar-badge{background:%s!important;border-color:%s!important;color:%s!important}.ar-strip{background:%s!important;color:#94A3B8!important}.ar-strip-val{color:#F1F5F9!important}}</style></head><body class="ar-canvas" style="margin:0;padding:24px 12px;background:%s;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Arial,sans-serif;color:#111827;"><div style="display:none!important;max-height:0;overflow:hidden;opacity:0;">%s</div><table role="presentation" width="100%%" cellspacing="0" cellpadding="0"><tr><td align="center"><table class="ar-card" role="presentation" width="100%%" cellspacing="0" cellpadding="0" style="max-width:540px;background:%s;border:1px solid %s;border-radius:14px;overflow:hidden;"><tr><td style="height:4px;background:%s;"></td></tr><tr><td style="padding:10px 18px 0;text-align:right;"><span class="ar-badge" style="font-size:11px;padding:2px 8px;border-radius:10px;background:%s;border:1px solid %s;color:%s;"><span style="display:inline-block;width:5px;height:5px;border-radius:50%%;background:%s;margin-right:4px;"></span>%s</span></td></tr><tr><td class="ar-main" style="padding:8px 28px 24px;text-align:center;">%s<h1 class="ar-title" style="font-size:%s;font-weight:700;line-height:1.35;margin:8px 0 0;color:#111827;">%s %s</h1>%s%s%s%s%s</td></tr><tr><td class="ar-footer" style="background:#FAFAFA;border-top:1px solid #F1F5F9;padding:13px 26px 14px;text-align:left;color:#64748B;font-size:11.5px;">%s%s</td></tr></table></td></tr></table></body></html>`, t.DarkCanvas, t.DarkCard, t.DarkCardBorder, "#10151F", "#1E2738", t.DarkFooterText, t.DarkFooterPill, t.DarkFooterPillInk, t.DarkPrimary, t.DarkPrimaryInk, t.DarkSecondary, t.DarkSecondaryBorder, t.DarkSecondaryInk, ks.DarkBg, ks.DarkBorder, ks.DarkInk, t.DarkFooter, t.Canvas, pre, t.Card, t.CardBorder, ks.Bar, ks.Bg, ks.Border, ks.Ink, ks.Bar, status, logo, map[bool]string{true: "20px", false: "21px"}[opts.Locale == "en"], esc(v.Headline), repeat, openOTP, func() string {
+		if strings.TrimSpace(primaryHTML) == "" {
+			return ""
+		}
+		return `<p class="ar-body" style="margin:16px 0 0;font-size:15.5px;font-weight:600;line-height:1.68;text-align:` + align + `;color:#111827;">` + strings.TrimSpace(primaryHTML) + `</p>`
+	}(), openItems, buttonWrap, strip, openPills, footerMeta)
 }
 
 func standaloneHostChip(line, host, chip string) (string, bool) {

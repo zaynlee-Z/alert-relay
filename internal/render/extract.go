@@ -1,6 +1,7 @@
 package render
 
 import (
+	"fmt"
 	"regexp"
 	"strconv"
 	"strings"
@@ -28,20 +29,47 @@ const (
 )
 
 type ViewModel struct {
-	Kind                                                                Kind
-	Layout                                                              Layout
-	Locale                                                              LocalePack
-	Theme                                                               Theme
-	Title, Headline, OTP, OTPHint, Summary, Host, Source, Time, EventID string
-	PrimaryLines, SecondaryLines                                        []string
-	Items                                                               []AlertItem
-	Fields                                                              []model.Field
-	Actions                                                             []model.ActionLink
-	LogoURL                                                             string
-	Pills                                                               []string
-	RepeatCount                                                         int
-	Severity                                                            model.Severity
+	Kind                                                                                  Kind
+	Layout                                                                                Layout
+	Locale                                                                                LocalePack
+	Theme                                                                                 Theme
+	Title, Headline, OTP, OTPHint, Summary, Host, Source, Time, ShortTime, Route, EventID string
+	PrimaryLines, SecondaryLines                                                          []string
+	Items                                                                                 []AlertItem
+	Fields, Facts                                                                         []model.Field
+	Actions                                                                               []model.ActionLink
+	LogoURL                                                                               string
+	Pills                                                                                 []string
+	RepeatCount                                                                           int
+	Severity                                                                              model.Severity
 }
+
+func formatTimeUTC(t time.Time) (full string, clock string) {
+	if t.IsZero() {
+		t = time.Now()
+	}
+	local := t.In(time.Local)
+	_, offset := local.Zone()
+	tzLabel := "UTC"
+	if offset != 0 {
+		if offset%3600 == 0 {
+			tzLabel = fmt.Sprintf("UTC%+d", offset/3600)
+		} else {
+			sign := "+"
+			if offset < 0 {
+				sign = "-"
+			}
+			abs := offset
+			if abs < 0 {
+				abs = -abs
+			}
+			tzLabel = fmt.Sprintf("UTC%s%d:%02d", sign, abs/3600, (abs%3600)/60)
+		}
+	}
+	localClock := local.Format("15:04:05")
+	return local.Format("2006-01-02 15:04:05") + " " + tzLabel, localClock
+}
+
 type AlertItem struct {
 	Title, Detail string
 	Severity      model.Severity
@@ -204,7 +232,7 @@ func BuildViewModel(e model.Event, opts Options) ViewModel {
 		logo = ""
 	}
 	lines := parseLines(body)
-	p := ParsedContent{Title: strings.TrimSpace(e.Payload.Title), Host: strings.TrimSpace(e.Payload.Host), Source: strings.TrimSpace(e.Payload.Source), Severity: e.Severity, EventID: e.EventID, Tags: e.Payload.Tags}
+	p := ParsedContent{Title: strings.TrimSpace(e.Payload.Title), Host: strings.TrimSpace(e.Payload.Host), Source: strings.TrimSpace(e.Payload.Source), Severity: e.Severity, EventID: e.EventID, Route: e.Route, Tags: e.Payload.Tags}
 	if p.Source == "" {
 		p.Source = e.Source
 	}
@@ -214,11 +242,8 @@ func BuildViewModel(e model.Event, opts Options) ViewModel {
 	if p.Severity == "" {
 		p.Severity = e.Payload.Severity
 	}
-	if e.ReceivedAt.IsZero() {
-		p.Time = time.Now().In(time.Local).Format("2006-01-02 15:04:05 MST")
-	} else {
-		p.Time = e.ReceivedAt.In(time.Local).Format("2006-01-02 15:04:05 MST")
-	}
+	var shortTime string
+	p.Time, shortTime = formatTimeUTC(e.ReceivedAt)
 	fields := append([]model.Field(nil), e.Payload.Fields...)
 	primary := []string{}
 	secondary := []string{}
@@ -271,7 +296,7 @@ func BuildViewModel(e model.Event, opts Options) ViewModel {
 	}
 	// Structured fields become digest items when the payload has no prose.
 	fieldsAsItems := false
-	if len(primary) == 0 && len(fields) >= 2 {
+	if len(primary) == 0 && len(items) == 0 && len(fields) >= 4 {
 		fieldsAsItems = true
 		for _, f := range fields {
 			items = append(items, AlertItem{Title: f.Label, Detail: f.Value, Severity: model.SeverityInfo})
@@ -288,14 +313,8 @@ func BuildViewModel(e model.Event, opts Options) ViewModel {
 	} else if len(items) >= 2 || (len(items) == 1 && len(primary) == 0 && len(fields) >= 2) {
 		layout = LayoutDigest
 	}
-	if len(primary) == 0 && len(items) == 0 {
-		for _, f := range fields {
-			secondary = append(secondary, f.Label+": "+f.Value)
-		}
-	} else if !fieldsAsItems {
-		for _, f := range fields {
-			secondary = append(secondary, f.Label+": "+f.Value)
-		}
+	for _, f := range fields {
+		secondary = append(secondary, f.Label+": "+f.Value)
 	}
 	if len(primary) > 2 {
 		secondary = append(secondary, primary[1:]...)
@@ -370,7 +389,11 @@ func BuildViewModel(e model.Event, opts Options) ViewModel {
 		summary = headline
 	}
 	summary = strings.Join(strings.Fields(summary), " ")
-	return ViewModel{Kind: kind, Layout: layout, Locale: loc, Theme: theme, Title: p.Title, Headline: headline, OTP: otp, OTPHint: loc.OTPHint, Summary: summary, Host: p.Host, Source: p.Source, Time: p.Time, EventID: e.EventID, PrimaryLines: primary, SecondaryLines: secondary, Items: items, Fields: fields, Actions: actions, LogoURL: logo, Pills: pills, RepeatCount: e.RepeatCount, Severity: e.Severity}
+	facts := append([]model.Field(nil), fields...)
+	if fieldsAsItems {
+		facts = nil
+	}
+	return ViewModel{Kind: kind, Layout: layout, Locale: loc, Theme: theme, Title: p.Title, Headline: headline, OTP: otp, OTPHint: loc.OTPHint, Summary: summary, Host: p.Host, Source: p.Source, Time: p.Time, ShortTime: shortTime, Route: p.Route, EventID: e.EventID, PrimaryLines: primary, SecondaryLines: secondary, Items: items, Fields: fields, Facts: facts, Actions: actions, LogoURL: logo, Pills: pills, RepeatCount: e.RepeatCount, Severity: e.Severity}
 }
 func ParseContent(e model.Event) ParsedContent {
 	v := BuildViewModel(e, DefaultOptions())

@@ -164,6 +164,7 @@ type RouteConfig struct {
 type RenderConfig struct {
 	Locale string `yaml:"locale" json:"locale"`
 	Theme  string `yaml:"theme" json:"theme"`
+	Style  string `yaml:"style" json:"style"`
 	Align  string `yaml:"align" json:"align"`
 	Logo   string `yaml:"logo" json:"logo"`
 }
@@ -190,7 +191,10 @@ func (c *Config) defaults() {
 		c.Render.Locale = "zh"
 	}
 	if c.Render.Theme == "" {
-		c.Render.Theme = "clean"
+		c.Render.Theme = "apple"
+	}
+	if c.Render.Style == "" {
+		c.Render.Style = "open"
 	}
 	if c.Render.Align == "" {
 		c.Render.Align = "smart"
@@ -504,6 +508,7 @@ func (c *Config) Validate() error {
 	c.defaults()
 	c.Render.Locale = strings.ToLower(strings.TrimSpace(c.Render.Locale))
 	c.Render.Theme = strings.ToLower(strings.TrimSpace(c.Render.Theme))
+	c.Render.Style = strings.ToLower(strings.TrimSpace(c.Render.Style))
 	c.Render.Align = strings.ToLower(strings.TrimSpace(c.Render.Align))
 	c.Render.Logo = strings.ToLower(strings.TrimSpace(c.Render.Logo))
 	if c.Render.Locale != "zh" && c.Render.Locale != "en" {
@@ -515,6 +520,9 @@ func (c *Config) Validate() error {
 	}
 	if !validThemes[c.Render.Theme] {
 		return fmt.Errorf("render.theme must be clean, linear, apple, github, morandi, ops, slate, or minimal, got %q", c.Render.Theme)
+	}
+	if c.Render.Style != "open" && c.Render.Style != "card" {
+		return fmt.Errorf("render.style must be open or card, got %q", c.Render.Style)
 	}
 	if c.Render.Align != "smart" && c.Render.Align != "center" && c.Render.Align != "left" {
 		return fmt.Errorf("render.align must be smart, center, or left, got %q", c.Render.Align)
@@ -787,7 +795,8 @@ func LoadFromEnv() (*RuntimeConfig, error) {
 	c := Config{
 		Render: RenderConfig{
 			Locale: envString("ALERT_RELAY_LOCALE", "zh"),
-			Theme:  envString("ALERT_RELAY_THEME", "clean"),
+			Theme:  envString("ALERT_RELAY_THEME", "apple"),
+			Style:  envString("ALERT_RELAY_RENDER_STYLE", "open"),
 			Align:  envString("ALERT_RELAY_RENDER_ALIGN", "smart"),
 			Logo:   envString("ALERT_RELAY_RENDER_LOGO", "auto"),
 		},

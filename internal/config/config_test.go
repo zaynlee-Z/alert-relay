@@ -54,7 +54,7 @@ func TestLoadDefaultsAndRedaction(t *testing.T) {
 	if strings.Contains(string(b), "top-secret") {
 		t.Fatal("secret leaked")
 	}
-	if r.Render.Locale != "zh" || r.Render.Theme != "clean" || r.Render.Align != "smart" || r.Render.Logo != "auto" {
+	if r.Render.Locale != "zh" || r.Render.Theme != "apple" || r.Render.Style != "open" || r.Render.Align != "smart" || r.Render.Logo != "auto" {
 		t.Fatalf("render defaults not applied: %+v", r.Render)
 	}
 }
@@ -63,17 +63,21 @@ func TestRenderConfigYAMLAndValidation(t *testing.T) {
 	os.Setenv("MASTER_KEY", strings.Repeat("a", 64))
 	os.Setenv("SRC_TOKEN", "x")
 	defer os.Clearenv()
-	y := validYAML("MASTER_KEY") + "render:\n  locale: EN\n  theme: slate\n  align: LEFT\n  logo: OFF\n"
+	y := validYAML("MASTER_KEY") + "render:\n  locale: EN\n  theme: slate\n  style: CARD\n  align: LEFT\n  logo: OFF\n"
 	r, err := LoadYAML([]byte(y))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r.Render.Locale != "en" || r.Render.Theme != "slate" || r.Render.Align != "left" || r.Render.Logo != "off" {
+	if r.Render.Locale != "en" || r.Render.Theme != "slate" || r.Render.Style != "card" || r.Render.Align != "left" || r.Render.Logo != "off" {
 		t.Fatalf("render yaml=%+v", r.Render)
 	}
 	bad := validYAML("MASTER_KEY") + "render:\n  theme: neon\n"
 	if _, err := LoadYAML([]byte(bad)); err == nil || !strings.Contains(err.Error(), "render.theme") {
 		t.Fatalf("invalid render config accepted: %v", err)
+	}
+	bad = validYAML("MASTER_KEY") + "render:\n  style: stacked\n"
+	if _, err := LoadYAML([]byte(bad)); err == nil || !strings.Contains(err.Error(), "render.style") {
+		t.Fatalf("invalid render style accepted: %v", err)
 	}
 }
 
@@ -164,6 +168,7 @@ func TestLoadFromEnvSMTPOnly(t *testing.T) {
 		"SMTP_IN_PASSWORD":         "inbound-password",
 		"ALERT_RELAY_LOCALE":       "en",
 		"ALERT_RELAY_THEME":        "minimal",
+		"ALERT_RELAY_RENDER_STYLE": "card",
 		"ALERT_RELAY_RENDER_ALIGN": "center",
 		"ALERT_RELAY_RENDER_LOGO":  "off",
 	})
@@ -171,7 +176,7 @@ func TestLoadFromEnvSMTPOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Render.Locale != "en" || cfg.Render.Theme != "minimal" || cfg.Render.Align != "center" || cfg.Render.Logo != "off" {
+	if cfg.Render.Locale != "en" || cfg.Render.Theme != "minimal" || cfg.Render.Style != "card" || cfg.Render.Align != "center" || cfg.Render.Logo != "off" {
 		t.Fatalf("render env overrides=%+v", cfg.Render)
 	}
 	if !cfg.Server.SMTP.Enabled || cfg.Server.SMTP.Listen != "0.0.0.0:2525" {

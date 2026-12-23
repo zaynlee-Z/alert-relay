@@ -30,10 +30,11 @@ storage:
     active_key_id: k1
     key_env: ALERT_RELAY_MASTER_KEY
 # Optional notification rendering controls.
-# Themes: clean (also linear), apple, github, morandi, ops, slate, minimal.
+# Themes: apple, clean (also linear), github, morandi, ops, slate, minimal.
 # render:
 #   locale: zh
-#   theme: clean
+#   theme: apple
+#   style: open
 #   align: smart
 #   logo: auto
 sources:

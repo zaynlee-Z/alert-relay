@@ -53,7 +53,7 @@ Enable `server.smtp`, authenticate with a configured source, and deliver to a ro
 
 ## Templates, themes, and locales
 
-Built-in layouts work without an app adapter and cover `verification`, `alert`, and `digest` messages. Set `ALERT_RELAY_LOCALE`, `ALERT_RELAY_THEME`, `ALERT_RELAY_RENDER_ALIGN`, and `ALERT_RELAY_RENDER_LOGO` in the environment, or use the matching `render.locale`, `render.theme`, `render.align`, and `render.logo` YAML fields. Available themes are `clean` (also `linear`), `apple`, `github`, `morandi`, `ops`, `slate`, and `minimal`.
+Built-in layouts work without an app adapter and cover `verification`, `alert`, and `digest` messages. Set `ALERT_RELAY_LOCALE`, `ALERT_RELAY_THEME`, `ALERT_RELAY_RENDER_STYLE`, `ALERT_RELAY_RENDER_ALIGN`, and `ALERT_RELAY_RENDER_LOGO` in the environment, or use the matching `render.locale`, `render.theme`, `render.style`, `render.align`, and `render.logo` YAML fields. The default theme is `apple` and the default email style is `open`. Available styles are `open` and `card`. Available themes are `apple`, `clean` (also `linear`), `github`, `morandi`, `ops`, `slate`, and `minimal`.
 
 ## Operations
 

@@ -20,7 +20,7 @@ func TestBuiltInEmailEscapesAndRendersFacts(t *testing.T) {
 	if !strings.Contains(subject, "[严重]") || strings.Contains(body, "<full>") || !strings.Contains(body, "192.0.2.1") || !strings.Contains(body, "#") {
 		t.Fatalf("unexpected rendered email subject=%q body=%q", subject, body)
 	}
-	if !strings.Contains(plain, "Host: hk-01") || !strings.Contains(body, "#DC2626") || strings.Contains(body, "View Details") {
+	if !strings.Contains(plain, "Host: hk-01") || !strings.Contains(body, "#E11D48") || strings.Contains(body, "View Details") {
 		t.Fatalf("missing email content plain=%q", plain)
 	}
 }
@@ -172,6 +172,55 @@ func TestThemeKindStylesRenderTintedBadge(t *testing.T) {
 				t.Fatalf("top bar color missing for %s", theme)
 			}
 		})
+	}
+}
+
+func TestFormatTimeUTCUsesExplicitOffsets(t *testing.T) {
+	previous := time.Local
+	t.Cleanup(func() { time.Local = previous })
+	cases := []struct {
+		zone  *time.Location
+		label string
+		clock string
+	}{
+		{time.UTC, "UTC", "00:11:19"},
+		{time.FixedZone("CST", 8*3600), "UTC+8", "08:11:19"},
+		{time.FixedZone("EST", -5*3600), "UTC-5", "19:11:19"},
+		{time.FixedZone("IST", 5*3600+30*60), "UTC+5:30", "05:41:19"},
+	}
+	for _, tc := range cases {
+		time.Local = tc.zone
+		full, clock := formatTimeUTC(time.Date(2026, 12, 24, 0, 11, 19, 0, time.UTC))
+		if !strings.HasSuffix(full, tc.label) || clock != tc.clock {
+			t.Fatalf("zone %s full=%q clock=%q", tc.label, full, clock)
+		}
+	}
+}
+
+func TestCompactFactsStayAlertAndFillStrip(t *testing.T) {
+	e := model.Event{EventID: "ssh-1", Source: "vpskit", Route: "alerts", ReceivedAt: time.Date(2026, 12, 24, 0, 11, 19, 0, time.UTC), Payload: model.Payload{Title: "SSH login", Host: "hk-edge-01", Body: "source 192.0.2.1 service ssh.service"}}
+	v := BuildViewModel(e, DefaultOptions())
+	if v.Layout != LayoutAlert {
+		t.Fatalf("compact facts layout=%s", v.Layout)
+	}
+	facts := buildStripFacts(v)
+	if len(facts) != 3 || facts[0].Label != "Source IP" || facts[1].Label != "Service" || facts[2].Label != "主机" || facts[2].Value != "hk-edge-01" {
+		t.Fatalf("strip facts=%+v", facts)
+	}
+}
+
+func TestEmailOpenAndCardStyles(t *testing.T) {
+	e := testEvent()
+	_, _, open := RenderEmailWithOptions(e, Options{Locale: "en", Theme: "apple", Style: "open", Align: "smart", Logo: "off"})
+	if strings.Contains(open, "%!") || !strings.Contains(open, `class="ar-main" style="padding:8px 28px 24px`) || !strings.Contains(open, `class="ar-strip"`) || !strings.Contains(open, `class="ar-footer" style="background:#FAFAFA`) {
+		t.Fatalf("open style missing D2 structure: %s", open)
+	}
+	if strings.Index(open, `style="margin:18px auto 0;`) > strings.Index(open, `class="ar-strip"`) {
+		t.Fatalf("open buttons are below strip")
+	}
+	_, _, card := RenderEmailWithOptions(e, Options{Locale: "en", Theme: "apple", Style: "card", Align: "smart", Logo: "off"})
+	if !strings.Contains(card, `class="ar-inner"`) {
+		t.Fatalf("card style lost inner panel")
 	}
 }
 
