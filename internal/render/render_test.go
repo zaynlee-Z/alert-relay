@@ -205,7 +205,7 @@ func TestThemeKindStylesRenderTintedBadge(t *testing.T) {
 		t.Run(theme, func(t *testing.T) {
 			ks := GetTheme(theme).Kinds["critical"]
 			_, _, body := RenderEmailWithOptions(testEvent(), Options{Locale: "en", Theme: theme, Align: "center", Logo: "off"})
-			if !strings.Contains(body, fmt.Sprintf(`class="ar-badge" style="font-size:11px;padding:2px 8px;border-radius:10px;background:%s;border:1px solid %s;color:%s;`, ks.Bg, ks.Border, ks.Ink)) {
+			if !strings.Contains(body, fmt.Sprintf(`class="ar-badge" style="font-size:11.5px;font-weight:600;padding:3px 10px;border-radius:999px;background:%s;border:1px solid %s;color:%s;`, ks.Bg, ks.Border, ks.Ink)) {
 				t.Fatalf("badge light colors missing for %s", theme)
 			}
 			if !strings.Contains(body, fmt.Sprintf(`background:%s;margin-right:4px;`, ks.Bar)) {
@@ -256,7 +256,7 @@ func TestCompactFactsBecomeDigestItems(t *testing.T) {
 		t.Fatalf("digest item severity=%+v", v.Items)
 	}
 	_, _, body := RenderEmail(e)
-	if strings.Contains(body, `class="ar-strip"`) || strings.Count(body, `border-left:3px solid`) != 2 {
+	if strings.Contains(body, `class="ar-strip"`) || strings.Count(body, `border-left:3.5px solid`) != 2 {
 		t.Fatalf("digest styling=%q", body)
 	}
 }
@@ -314,7 +314,7 @@ func TestDigestItemsUseColoredBarsWithoutStrip(t *testing.T) {
 		t.Fatalf("layout=%s", v.Layout)
 	}
 	_, _, body := RenderEmail(e)
-	if strings.Contains(body, `class="ar-strip"`) || strings.Count(body, `border-left:3px solid`) < 3 || !strings.Contains(body, `margin-top:16px;text-align:left;`) || !strings.Contains(body, `background:#F8FAFC;border-radius:0 7px 7px 0;padding:10px 14px;margin-bottom:8px;`) {
+	if strings.Contains(body, `class="ar-strip"`) || strings.Count(body, `border-left:3.5px solid`) < 3 || !strings.Contains(body, `margin-top:24px;text-align:left;`) || !strings.Contains(body, `background:#F8FAFC;border-left:3.5px solid`) || !strings.Contains(body, `border-radius:0 12px 12px 0;padding:14px 18px;margin-bottom:12px;`) {
 		t.Fatalf("digest styling=%q", body)
 	}
 }
@@ -322,10 +322,10 @@ func TestDigestItemsUseColoredBarsWithoutStrip(t *testing.T) {
 func TestEmailOpenAndCardStyles(t *testing.T) {
 	e := testEvent()
 	_, _, open := RenderEmailWithOptions(e, Options{Locale: "en", Theme: "apple", Style: "open", Align: "smart", Logo: "off"})
-	if strings.Contains(open, "%!") || !strings.Contains(open, `class="ar-main" style="padding:8px 28px 24px`) || !strings.Contains(open, `class="ar-strip"`) || !strings.Contains(open, `class="ar-footer" style="background:#FAFAFA`) {
+	if strings.Contains(open, "%!") || !strings.Contains(open, `style="max-width:600px;background:`) || !strings.Contains(open, `border-radius:24px;overflow:hidden;box-shadow:0 4px 20px rgba(15,23,42,0.045);`) || !strings.Contains(open, `class="ar-main" style="padding:18px 44px 36px`) || !strings.Contains(open, `class="ar-strip" style="margin-top:28px;background:`) || !strings.Contains(open, `class="ar-footer" style="background:#FAFAFA;border-top:1px solid #F1F5F9;padding:20px 44px 24px;text-align:left;color:#64748B;font-size:12px;line-height:1.75;`) || !strings.Contains(open, `style="display:inline-block;padding:12px 28px;border-radius:999px;`) || !strings.Contains(open, `style="display:inline-block;background:#E8ECF1;color:#838D9D;padding:2px 10px;border-radius:999px;margin:0 6px 0 0;font-size:11px;font-weight:500;`) {
 		t.Fatalf("open style missing D2 structure: %s", open)
 	}
-	if strings.Index(open, `style="margin:18px auto 0;`) > strings.Index(open, `class="ar-strip"`) {
+	if strings.Index(open, `style="margin:28px auto 0;`) > strings.Index(open, `class="ar-strip"`) {
 		t.Fatalf("open buttons are below strip")
 	}
 	_, _, card := RenderEmailWithOptions(e, Options{Locale: "en", Theme: "apple", Style: "card", Align: "smart", Logo: "off"})

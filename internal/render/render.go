@@ -299,6 +299,10 @@ func compactHeadline(v ViewModel) string {
 
 func RenderEmailWithOptions(e model.Event, opts Options) (subject, plain, body string) {
 	v := BuildViewModel(e, opts)
+	style := strings.ToLower(strings.TrimSpace(opts.Style))
+	if style == "" {
+		style = "open"
+	}
 	subject = statusPrefix(v) + v.Headline
 	if v.OTP != "" {
 		subject = strings.ReplaceAll(subject, v.OTP, "")
@@ -391,11 +395,11 @@ func RenderEmailWithOptions(e model.Event, opts Options) (subject, plain, body s
 		}
 		label := esc(i.Title)
 		detail := esc(i.Detail)
-		if v.Layout == LayoutDigest {
+		if v.Layout == LayoutDigest && style == "open" {
 			if label == "" {
-				items += fmt.Sprintf(`<div class="ar-item" style="background:#F8FAFC;border-radius:0 7px 7px 0;padding:10px 14px;margin-bottom:8px;border-left:3px solid %s;font-size:12.5px;font-weight:400;color:#64748B;">%s</div>`, itemAccent, detail)
+				items += fmt.Sprintf(`<div class="ar-item" style="background:#F8FAFC;border-left:3.5px solid %s;border-radius:0 12px 12px 0;padding:14px 18px;margin-bottom:12px;font-size:13px;font-weight:400;color:#64748B;">%s</div>`, itemAccent, detail)
 			} else {
-				items += fmt.Sprintf(`<div class="ar-item" style="background:#F8FAFC;border-radius:0 7px 7px 0;padding:10px 14px;margin-bottom:8px;border-left:3px solid %s;"><b style="font-size:15px;">%s</b><div style="font-size:12.5px;font-weight:400;color:#64748B;">%s</div></div>`, itemAccent, label, detail)
+				items += fmt.Sprintf(`<div class="ar-item" style="background:#F8FAFC;border-left:3.5px solid %s;border-radius:0 12px 12px 0;padding:14px 18px;margin-bottom:12px;"><b style="font-size:15px;font-weight:600;">%s</b><div style="font-size:13px;font-weight:400;color:#64748B;margin-top:3px;">%s</div></div>`, itemAccent, label, detail)
 			}
 		} else if label == "" {
 			items += fmt.Sprintf(`<div class="ar-item" style="padding:8px 10px;margin:4px 0;background:%s;border-left:3px solid %s;font-size:12.5px;font-weight:400;color:#64748B;">%s</div>`, t.Item, itemAccent, detail)
@@ -419,13 +423,21 @@ func RenderEmailWithOptions(e model.Event, opts Options) (subject, plain, body s
 	}
 	pills := ""
 	for _, x := range v.Pills {
-		pills += fmt.Sprintf(`<span class="ar-pill" style="display:inline-block;background:%s;color:%s;border-radius:10px;padding:2px 7px;margin:3px;font-size:11px;">%s</span>`, t.FooterPill, t.FooterPillInk, esc(x))
+		if style == "open" {
+			pills += fmt.Sprintf(`<span class="ar-pill" style="display:inline-block;background:%s;color:%s;padding:2px 10px;border-radius:999px;margin:0 6px 0 0;font-size:11px;font-weight:500;">%s</span>`, t.FooterPill, t.FooterPillInk, esc(x))
+		} else {
+			pills += fmt.Sprintf(`<span class="ar-pill" style="display:inline-block;background:%s;color:%s;border-radius:10px;padding:2px 7px;margin:3px;font-size:11px;">%s</span>`, t.FooterPill, t.FooterPillInk, esc(x))
+		}
 	}
 	primaryHTML := ""
 	for _, line := range v.PrimaryLines {
 		lineHTML := esc(line)
 		if len(v.Host) >= 3 {
-			chip := `<span class="ar-chip" style="display:inline-block;padding:2px 6px;border-radius:6px;background:` + t.Chip + `;border:1px solid ` + t.ChipBorder + `;color:` + t.ChipInk + `;font-size:12px;font-weight:600;">` + esc(v.Host) + `</span>`
+			chipStyle := `display:inline-block;padding:2px 6px;border-radius:6px;background:` + t.Chip + `;border:1px solid ` + t.ChipBorder + `;color:` + t.ChipInk + `;font-size:12px;font-weight:600;`
+			if style == "open" {
+				chipStyle = `display:inline-block;padding:1px 8px;border-radius:7px;background:` + t.Chip + `;border:1px solid ` + t.ChipBorder + `;color:` + t.ChipInk + `;font-size:13.5px;font-weight:600;`
+			}
+			chip := `<span class="ar-chip" style="` + chipStyle + `">` + esc(v.Host) + `</span>`
 			if replaced, ok := standaloneHostChip(line, v.Host, chip); ok {
 				lineHTML = replaced
 			}
@@ -454,10 +466,6 @@ func RenderEmailWithOptions(e model.Event, opts Options) (subject, plain, body s
 	buttonWrap := ""
 	if buttons != "" {
 		buttonWrap = `<table role="presentation" align="center" cellspacing="0" cellpadding="0" style="margin:18px auto 0;"><tr><td align="center">` + buttons + `</td></tr></table>`
-	}
-	style := strings.ToLower(strings.TrimSpace(opts.Style))
-	if style == "" {
-		style = "open"
 	}
 	if style == "open" {
 		body = renderEmailOpen(v, opts, pre, status, logo, repeat, otp, primaryHTML, items, pills)
@@ -509,17 +517,17 @@ func renderEmailOpen(v ViewModel, opts Options, pre, status, logo, repeat, otp, 
 			}
 			tables += fmt.Sprintf(`<table role="presentation" width="100%%" cellspacing="0" cellpadding="0" style="margin-top:%dpx;table-layout:auto;"><tr><td colspan="3" class="ar-sub" style="white-space:nowrap;text-align:center;padding:2px 8px;font-size:12.5px;color:#64748B;">%s</td></tr></table>`, marginTop, esc(strings.Join(extraSecondary, " · ")))
 		}
-		strip = fmt.Sprintf(`<div class="ar-strip" style="margin-top:16px;background:%s;border-radius:8px;padding:8px 14px;">%s</div>`, t.Footer, tables)
+		strip = fmt.Sprintf(`<div class="ar-strip" style="margin-top:28px;background:%s;border-radius:12px;padding:12px 18px;">%s</div>`, t.Footer, tables)
 	}
 	openOTP := otp
 	if v.OTP != "" {
-		openOTP = fmt.Sprintf(`<div class="ar-sub" style="font-size:12px;font-weight:600;margin-top:12px;">%s</div><div class="ar-otp" style="max-width:340px;margin:16px auto 14px;border:1px dashed %s;border-radius:8px;padding:12px 10px;text-align:center;font:700 30px ui-monospace,Menlo,monospace;letter-spacing:.22em;user-select:all;">%s</div><div class="ar-sub" style="font-size:12px;font-weight:400;margin-bottom:8px;">%s</div>`, esc(v.Locale.OTPLabel), t.Accents["verification"], esc(v.OTP), esc(v.Locale.OTPHint))
+		openOTP = fmt.Sprintf(`<div class="ar-sub" style="font-size:12px;font-weight:600;margin-top:12px;">%s</div><div class="ar-otp" style="max-width:360px;margin:22px auto 20px;border:1px dashed %s;border-radius:14px;padding:18px 20px;text-align:center;font-size:32px;font-weight:700;font-family:ui-monospace,Menlo,monospace;letter-spacing:.24em;user-select:all;">%s</div><div class="ar-sub" style="font-size:12px;font-weight:400;margin-bottom:8px;">%s</div>`, esc(v.Locale.OTPLabel), t.Accents["verification"], esc(v.OTP), esc(v.Locale.OTPHint))
 	}
 	openItems := ""
 	if items != "" {
 		style := "text-align:left;"
 		if v.Layout == LayoutDigest {
-			style = "margin-top:16px;text-align:left;"
+			style = "margin-top:24px;text-align:left;"
 		}
 		openItems = `<div style="` + style + `">` + items + `</div>`
 	}
@@ -530,11 +538,11 @@ func renderEmailOpen(v ViewModel, opts Options, pre, status, logo, repeat, otp, 
 		if i > 0 {
 			cls, bg, color, border = "ar-btn-sec", t.Secondary, t.SecondaryInk, "1px solid "+t.SecondaryBorder
 		}
-		buttons += fmt.Sprintf(`<a class="%s" href="%s" style="display:inline-block;padding:10px 16px;border-radius:%s;background:%s;color:%s;border:%s;text-decoration:none;font-weight:600;margin:4px;">%s</a>`, cls, esc(a.URL), t.RadiusButton, bg, color, border, esc(a.Label))
+		buttons += fmt.Sprintf(`<a class="%s" href="%s" style="display:inline-block;padding:12px 28px;border-radius:999px;background:%s;color:%s;border:%s;text-decoration:none;font-size:14px;font-weight:600;margin:4px;">%s</a>`, cls, esc(a.URL), bg, color, border, esc(a.Label))
 	}
 	buttonWrap := ""
 	if buttons != "" {
-		buttonWrap = `<table role="presentation" align="center" cellspacing="0" cellpadding="0" style="margin:18px auto 0;"><tr><td align="center">` + buttons + `</td></tr></table>`
+		buttonWrap = `<table role="presentation" align="center" cellspacing="0" cellpadding="0" style="margin:28px auto 0;"><tr><td align="center">` + buttons + `</td></tr></table>`
 	}
 	footerMeta := ""
 	if v.Host != "" || v.Time != "" {
@@ -559,13 +567,13 @@ func renderEmailOpen(v ViewModel, opts Options, pre, status, logo, repeat, otp, 
 	}
 	openPills := ""
 	if pills != "" {
-		openPills = `<div style="margin-bottom:7px;">` + pills + `</div>`
+		openPills = `<div style="margin-bottom:10px;">` + pills + `</div>`
 	}
-	return fmt.Sprintf(`<!doctype html><html><head><meta name="color-scheme" content="light dark"><style>@media (prefers-color-scheme:dark){.ar-canvas{background:%s!important}.ar-card{background:%s!important;border-color:%s!important}.ar-footer{background:%s!important;border-color:%s!important;color:%s!important}.ar-title,.ar-body{color:#F8FAFC!important}.ar-sub{color:#94A3B8!important}.ar-chip{background:#1E2738!important;border-color:#334155!important;color:#E2E8F0!important}.ar-pill{background:%s!important;color:%s!important}.ar-btn-primary{background:%s!important;color:%s!important}.ar-btn-sec{background:%s!important;border-color:%s!important;color:%s!important}.ar-otp{background:#18202E!important}.ar-item{background:#18202E!important}.ar-repeat{background:#1E2738!important;color:#CBD5E1!important;border-color:#475569!important}.ar-badge{background:%s!important;border-color:%s!important;color:%s!important}.ar-strip{background:%s!important;color:#64748B!important}.ar-strip-val{color:#94A3B8!important}}</style></head><body class="ar-canvas" style="margin:0;padding:24px 12px;background:%s;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Arial,sans-serif;color:#111827;"><div style="display:none!important;max-height:0;overflow:hidden;opacity:0;">%s</div><table role="presentation" width="100%%" cellspacing="0" cellpadding="0"><tr><td align="center"><table class="ar-card" role="presentation" width="100%%" cellspacing="0" cellpadding="0" style="max-width:540px;background:%s;border:1px solid %s;border-radius:14px;overflow:hidden;"><tr><td style="height:4px;background:%s;"></td></tr><tr><td style="padding:10px 18px 0;text-align:right;"><span class="ar-badge" style="font-size:11px;padding:2px 8px;border-radius:10px;background:%s;border:1px solid %s;color:%s;"><span style="display:inline-block;width:5px;height:5px;border-radius:50%%;background:%s;margin-right:4px;"></span>%s</span></td></tr><tr><td class="ar-main" style="padding:8px 28px 24px;text-align:center;">%s<h1 class="ar-title" style="font-size:%s;font-weight:700;line-height:1.35;margin:8px 0 0;color:#111827;">%s %s</h1>%s%s%s%s%s</td></tr><tr><td class="ar-footer" style="background:#FAFAFA;border-top:1px solid #F1F5F9;padding:13px 26px 14px;text-align:left;color:#64748B;font-size:11.5px;">%s%s</td></tr></table></td></tr></table></body></html>`, t.DarkCanvas, t.DarkCard, t.DarkCardBorder, "#10151F", "#1E2738", t.DarkFooterText, t.DarkFooterPill, t.DarkFooterPillInk, t.DarkPrimary, t.DarkPrimaryInk, t.DarkSecondary, t.DarkSecondaryBorder, t.DarkSecondaryInk, ks.DarkBg, ks.DarkBorder, ks.DarkInk, t.DarkFooter, t.Canvas, pre, t.Card, t.CardBorder, ks.Bar, ks.Bg, ks.Border, ks.Ink, ks.Bar, status, logo, map[bool]string{true: "20px", false: "21px"}[opts.Locale == "en"], esc(compactHeadline(v)), repeat, openOTP, func() string {
+	return fmt.Sprintf(`<!doctype html><html><head><meta name="color-scheme" content="light dark"><style>@media (prefers-color-scheme:dark){.ar-canvas{background:%s!important}.ar-card{background:%s!important;border-color:%s!important}.ar-footer{background:%s!important;border-color:%s!important;color:%s!important}.ar-title{color:#F8FAFC!important}.ar-body{color:#E2E8F0!important}.ar-sub{color:#94A3B8!important}.ar-chip{background:#1E2738!important;border-color:#334155!important;color:#E2E8F0!important}.ar-pill{background:%s!important;color:%s!important}.ar-btn-primary{background:%s!important;color:%s!important}.ar-btn-sec{background:%s!important;border-color:%s!important;color:%s!important}.ar-otp{background:#18202E!important}.ar-item{background:#18202E!important}.ar-repeat{background:#1E2738!important;color:#CBD5E1!important;border-color:#475569!important}.ar-badge{background:%s!important;border-color:%s!important;color:%s!important}.ar-strip{background:%s!important;color:#64748B!important}.ar-strip-val{color:#94A3B8!important}}</style></head><body class="ar-canvas" style="margin:0;padding:24px 12px;background:%s;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Arial,sans-serif;color:#111827;"><div style="display:none!important;max-height:0;overflow:hidden;opacity:0;">%s</div><table role="presentation" width="100%%" cellspacing="0" cellpadding="0"><tr><td align="center"><table class="ar-card" role="presentation" width="100%%" cellspacing="0" cellpadding="0" style="max-width:600px;background:%s;border:1px solid %s;border-radius:24px;overflow:hidden;box-shadow:0 4px 20px rgba(15,23,42,0.045);"><tr><td style="height:4px;background:%s;"></td></tr><tr><td style="padding:18px 26px 0;text-align:right;"><span class="ar-badge" style="font-size:11.5px;font-weight:600;padding:3px 10px;border-radius:999px;background:%s;border:1px solid %s;color:%s;"><span style="display:inline-block;width:5.5px;height:5.5px;border-radius:50%%;background:%s;margin-right:4px;"></span>%s</span></td></tr><tr><td class="ar-main" style="padding:18px 44px 36px;text-align:center;">%s<h1 class="ar-title" style="font-size:%s;font-weight:700;letter-spacing:-0.02em;line-height:1.3;margin:6px 0 0;color:#111827;">%s %s</h1>%s%s%s%s%s</td></tr><tr><td class="ar-footer" style="background:#FAFAFA;border-top:1px solid #F1F5F9;padding:20px 44px 24px;text-align:left;color:#64748B;font-size:12px;line-height:1.75;">%s%s</td></tr></table></td></tr></table></body></html>`, t.DarkCanvas, t.DarkCard, t.DarkCardBorder, "#10151F", "#1E2738", t.DarkFooterText, t.DarkFooterPill, t.DarkFooterPillInk, t.DarkPrimary, t.DarkPrimaryInk, t.DarkSecondary, t.DarkSecondaryBorder, t.DarkSecondaryInk, ks.DarkBg, ks.DarkBorder, ks.DarkInk, t.DarkFooter, t.Canvas, pre, t.Card, t.CardBorder, ks.Bar, ks.Bg, ks.Border, ks.Ink, ks.Bar, status, logo, map[bool]string{true: "24px", false: "25px"}[opts.Locale == "en"], esc(compactHeadline(v)), repeat, openOTP, func() string {
 		if strings.TrimSpace(primaryHTML) == "" {
 			return ""
 		}
-		return `<p class="ar-body" style="margin:16px 0 0;font-size:15.5px;font-weight:600;line-height:1.68;text-align:` + align + `;color:#111827;">` + strings.TrimSpace(primaryHTML) + `</p>`
+		return `<p class="ar-body" style="margin:18px 0 0;font-size:15.5px;font-weight:500;line-height:1.75;text-align:` + align + `;color:#1E293B;">` + strings.TrimSpace(primaryHTML) + `</p>`
 	}(), openItems, buttonWrap, strip, openPills, footerMeta)
 }
 
