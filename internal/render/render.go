@@ -188,7 +188,7 @@ func kindLabel(v ViewModel) string {
 		return v.Locale.Notice
 	}
 }
-func statusPrefix(v ViewModel) string { return "[" + kindLabel(v) + "] " }
+func statusPrefix(v ViewModel) string { return kindLabel(v) + " · " }
 func accent(v ViewModel) string {
 	if v.Kind == KindVerification {
 		return v.Theme.Accents["verification"]
@@ -235,7 +235,7 @@ func cleanTitle(title string, sev model.Severity) string {
 }
 
 func compactHeadline(v ViewModel) string {
-	original := v.Headline
+	original := cleanHeadline(v.Headline)
 	headline := strings.TrimSpace(original)
 	strip := func(value, suffix string) (string, bool) {
 		if suffix == "" || len(value) < len(suffix) || !strings.EqualFold(value[len(value)-len(suffix):], suffix) {
@@ -264,14 +264,6 @@ func compactHeadline(v ViewModel) string {
 		}
 		return value, false
 	}
-	if v.Source != "" {
-		for _, prefix := range []string{v.Source + " ", v.Source + ": ", v.Source + "："} {
-			if len(headline) >= len(prefix) && strings.EqualFold(headline[:len(prefix)], prefix) {
-				headline = strings.TrimSpace(headline[len(prefix):])
-				break
-			}
-		}
-	}
 	for {
 		stripped := false
 		for _, token := range []string{v.Host, v.Source} {
@@ -284,6 +276,17 @@ func compactHeadline(v ViewModel) string {
 		}
 		if !stripped {
 			break
+		}
+	}
+	if v.Source != "" {
+		for _, prefix := range []string{v.Source + " ", v.Source + ": ", v.Source + "："} {
+			if len(headline) >= len(prefix) && strings.EqualFold(headline[:len(prefix)], prefix) {
+				candidate := strings.TrimSpace(headline[len(prefix):])
+				if len(strings.Fields(candidate)) >= 2 {
+					headline = candidate
+				}
+				break
+			}
 		}
 	}
 	if strings.HasPrefix(headline, "[") && strings.HasSuffix(headline, "]") {
@@ -422,7 +425,10 @@ func RenderEmailWithOptions(e model.Event, opts Options) (subject, plain, body s
 		buttons += fmt.Sprintf(`<a class="%s" href="%s" style="display:inline-block;padding:10px 16px;border-radius:%s;background:%s;color:%s;border:%s;text-decoration:none;font-weight:600;margin:4px;">%s</a>`, cls, esc(a.URL), t.RadiusButton, bg, color, border, esc(a.Label))
 	}
 	pills := ""
-	for _, x := range v.Pills {
+	for i, x := range v.Pills {
+		if i > 0 {
+			pills += " "
+		}
 		if style == "open" {
 			pills += fmt.Sprintf(`<span class="ar-pill" style="display:inline-block;background:%s;color:%s;padding:2px 10px;border-radius:999px;margin:0 6px 0 0;font-size:11px;font-weight:500;">%s</span>`, t.FooterPill, t.FooterPillInk, esc(x))
 		} else {

@@ -17,7 +17,7 @@ func testEvent() model.Event {
 
 func TestBuiltInEmailEscapesAndRendersFacts(t *testing.T) {
 	subject, plain, body := RenderEmail(testEvent())
-	if !strings.Contains(subject, "[严重]") || strings.Contains(body, "<full>") || !strings.Contains(body, "192.0.2.1") || !strings.Contains(body, "#") {
+	if !strings.Contains(subject, "严重 · ") || strings.Contains(body, "<full>") || !strings.Contains(body, "192.0.2.1") || !strings.Contains(body, "#") {
 		t.Fatalf("unexpected rendered email subject=%q body=%q", subject, body)
 	}
 	if !strings.Contains(plain, "Host: hk-01") || !strings.Contains(body, "#E11D48") || strings.Contains(body, "View Details") {
@@ -81,7 +81,7 @@ func TestSeverityResolutionRequiresAllRecoveredItems(t *testing.T) {
 func TestEmailSubjectKeepsSeverityPrefixButHeadlineDoesNot(t *testing.T) {
 	e := testEvent()
 	subject, _, body := RenderEmail(e)
-	if !strings.HasPrefix(subject, "[严重]") {
+	if !strings.HasPrefix(subject, "严重 · ") {
 		t.Fatalf("subject=%q", subject)
 	}
 	if !strings.Contains(body, "<h1") || strings.Contains(body, "<h1 style=\"font-size:20px;font-weight:700;line-height:1.35;color:#111827;margin:0;\">[CRITICAL]") {
@@ -97,6 +97,8 @@ func TestCompactHeadline(t *testing.T) {
 	}{
 		{name: "host colon", view: ViewModel{Headline: "节点离线：us-west-01", Host: "us-west-01"}, want: "节点离线"},
 		{name: "bracket status", view: ViewModel{Headline: "[Komari/Test] komari", Source: "komari", Host: "komari"}, want: "Komari Test"},
+		{name: "emoji bracket offline", view: ViewModel{Headline: "🔴 [Komari/Offline] N100", Source: "komari", Host: "N100"}, want: "Komari Offline"},
+		{name: "emoji bracket online", view: ViewModel{Headline: "🟢 [Komari/Online] N100", Source: "komari", Host: "N100"}, want: "Komari Online"},
 		{name: "source prefix and host suffix", view: ViewModel{Headline: "vpskit SSH login (Rak-US-4837)", Source: "vpskit", Host: "Rak-US-4837"}, want: "SSH login"},
 		{name: "host suffix", view: ViewModel{Headline: "SSH Login (Rak-US-4837)", Source: "vpskit", Host: "Rak-US-4837"}, want: "SSH Login"},
 	}
@@ -109,10 +111,33 @@ func TestCompactHeadline(t *testing.T) {
 	}
 }
 
+func TestKomariEmojiBracketCleanupAndOnlineResolved(t *testing.T) {
+	off := model.Event{EventID: "k-off", Source: "komari", Severity: model.SeverityCritical, Payload: model.Payload{Title: "🔴 [Komari/Offline] N100", Host: "N100", Source: "komari", Body: "Event: Offline\nServer: N100", Tags: []string{"offline"}}}
+	subj, _, body := RenderEmail(off)
+	if subj != "严重 · Komari Offline N100" {
+		t.Fatalf("offline subject=%q", subj)
+	}
+	if strings.Contains(body, "🔴") || strings.Contains(body, "[Komari/Offline]") || !strings.Contains(body, ">Komari Offline </h1>") {
+		t.Fatalf("offline body not cleaned: %q", body)
+	}
+	if !strings.Contains(body, `>komari</span> <span class="ar-pill"`) {
+		t.Fatalf("pills lack separating space: %q", body)
+	}
+
+	on := model.Event{EventID: "k-on", Source: "komari", Severity: model.SeverityInfo, Payload: model.Payload{Title: "🟢 [Komari/Online] N100", Host: "N100", Source: "komari", Body: "Event: Online\nServer: N100", Tags: []string{"online"}}}
+	onSubj, _, onBody := RenderEmail(on)
+	if onSubj != "已恢复 · Komari Online N100" {
+		t.Fatalf("online subject=%q", onSubj)
+	}
+	if strings.Contains(onBody, "🟢") || strings.Contains(onBody, "[Komari/Online]") || !strings.Contains(onBody, ">Komari Online </h1>") || !strings.Contains(onBody, "#10B981") {
+		t.Fatalf("online body not resolved/cleaned: %q", onBody)
+	}
+}
+
 func TestEmailSubjectKeepsFullHeadlineWhenCardCompactsIt(t *testing.T) {
 	e := model.Event{EventID: "ssh-2", Source: "vpskit", Severity: model.SeverityCritical, Payload: model.Payload{Title: "SSH Login (Rak-US-4837)", Host: "Rak-US-4837", Body: "Login accepted"}}
 	subject, _, body := RenderEmailWithOptions(e, Options{Locale: "en", Style: "open", Logo: "off"})
-	if subject != "[CRITICAL] SSH Login (Rak-US-4837)" {
+	if subject != "CRITICAL · SSH Login (Rak-US-4837)" {
 		t.Fatalf("subject=%q", subject)
 	}
 	if !strings.Contains(body, ">SSH Login </h1>") || strings.Contains(body, ">SSH Login (Rak-US-4837) </h1>") {
@@ -154,7 +179,7 @@ func TestResolvedEmailUsesResolvedSubjectPrefix(t *testing.T) {
 	e.Severity = model.SeverityInfo
 	e.Payload.Body = "Recovered: disk is healthy"
 	subject, _, body := RenderEmail(e)
-	if subject != "[已恢复] vpskit patrol (hk-edge-01)" || strings.Contains(body, "View Details") {
+	if subject != "已恢复 · vpskit patrol (hk-edge-01)" || strings.Contains(body, "View Details") {
 		t.Fatalf("unexpected resolved email subject=%q body=%q", subject, body)
 	}
 }
@@ -163,7 +188,7 @@ func TestPassthroughSanitizesMarkup(t *testing.T) {
 	e := testEvent()
 	e.Payload.HTML = `<table onclick="bad"><tr><td>Vaultwarden</td></tr></table><script>alert(1)</script><a href="javascript:alert(1)">x</a>`
 	subject, plain, body := RenderEmail(e)
-	if !strings.Contains(subject, "[严重]") || strings.Contains(body, "script") || strings.Contains(body, "onclick") || strings.Contains(body, "javascript:") || plain == "" {
+	if !strings.Contains(subject, "严重 · ") || strings.Contains(body, "script") || strings.Contains(body, "onclick") || strings.Contains(body, "javascript:") || plain == "" {
 		t.Fatalf("unsafe passthrough subject=%q plain=%q body=%q", subject, plain, body)
 	}
 }

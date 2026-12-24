@@ -84,7 +84,11 @@ type ParsedContent struct {
 }
 
 var (
+	leadingEmojiRE   = regexp.MustCompile(`^(?:[\x{1F300}-\x{1FAFF}\x{2600}-\x{27BF}\x{FE0E}\x{FE0F}\x{200D}]|\s)+`)
+	leadingBracketRE = regexp.MustCompile(`^\[([^\[\]]+)\]\s*`)
 	severityPrefixRE = regexp.MustCompile(`(?i)^\s*\[(critical|warn|warning|info|resolved)\]\s*`)
+	onlineWordRE     = regexp.MustCompile(`(?i)(?:\bonline\b|\bresolved\b|\brecovered\b|已恢复|恢复|上线)`)
+	offlineWordRE    = regexp.MustCompile(`(?i)(?:\boffline\b|\bdown\b|离线|宕机|失联|不可达)`)
 	alertRE          = regexp.MustCompile(`(?i)^\s*\[(critical|warning|warn|info)\]\s*([^:：]+?)(?:\s*[:：]\s*(.*))?$`)
 	factRE           = regexp.MustCompile(`^\s*([^:：]{1,32})\s*[:：]\s*(.+?)\s*$`)
 	sourceServiceRE  = regexp.MustCompile(`(?i)^\s*source\s+([^\s]+)\s+service\s+([^\s]+)\s*$`)
@@ -101,8 +105,8 @@ var (
 )
 
 func severityKind(e model.Event, body string, items []AlertItem) Kind {
-	titleLower := strings.ToLower(strings.TrimSpace(e.Payload.Title))
-	if strings.HasPrefix(titleLower, "[resolved]") || strings.HasPrefix(titleLower, "resolved") || strings.HasPrefix(titleLower, "recovered") {
+	titleLower := strings.ToLower(cleanHeadline(e.Payload.Title))
+	if strings.HasPrefix(titleLower, "resolved") || strings.HasPrefix(titleLower, "recovered") {
 		return KindResolved
 	}
 	for _, i := range items {
@@ -127,6 +131,9 @@ func severityKind(e model.Event, body string, items []AlertItem) Kind {
 	}
 	if e.Payload.Severity == model.SeverityWarning {
 		return KindWarning
+	}
+	if onlineWordRE.MatchString(titleLower) && !offlineWordRE.MatchString(titleLower) {
+		return KindResolved
 	}
 	return KindNotice
 }
@@ -193,8 +200,27 @@ func extractOTP(body string) string {
 }
 func cleanHeadline(s string, _ ...model.Severity) string {
 	s = strings.TrimSpace(s)
-	for severityPrefixRE.MatchString(s) {
-		s = severityPrefixRE.ReplaceAllString(s, "")
+	for {
+		prev := s
+		s = strings.TrimSpace(leadingEmojiRE.ReplaceAllString(s, ""))
+		for severityPrefixRE.MatchString(s) {
+			s = strings.TrimSpace(severityPrefixRE.ReplaceAllString(s, ""))
+		}
+		if m := leadingBracketRE.FindStringSubmatchIndex(s); m != nil {
+			inner := strings.TrimSpace(strings.ReplaceAll(s[m[2]:m[3]], "/", " "))
+			inner = strings.Join(strings.Fields(inner), " ")
+			rest := strings.TrimSpace(s[m[1]:])
+			if inner != "" && rest != "" {
+				s = inner + " " + rest
+			} else if inner != "" {
+				s = inner
+			} else {
+				s = rest
+			}
+		}
+		if s == prev {
+			break
+		}
 	}
 	return strings.TrimSpace(s)
 }
