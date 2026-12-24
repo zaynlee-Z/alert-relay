@@ -89,6 +89,52 @@ func TestEmailSubjectKeepsSeverityPrefixButHeadlineDoesNot(t *testing.T) {
 	}
 }
 
+func TestCompactHeadline(t *testing.T) {
+	tests := []struct {
+		name string
+		view ViewModel
+		want string
+	}{
+		{name: "host colon", view: ViewModel{Headline: "节点离线：us-west-01", Host: "us-west-01"}, want: "节点离线"},
+		{name: "bracket status", view: ViewModel{Headline: "[Komari/Test] komari", Source: "komari", Host: "komari"}, want: "Komari Test"},
+		{name: "source prefix and host suffix", view: ViewModel{Headline: "vpskit SSH login (Rak-US-4837)", Source: "vpskit", Host: "Rak-US-4837"}, want: "SSH login"},
+		{name: "host suffix", view: ViewModel{Headline: "SSH Login (Rak-US-4837)", Source: "vpskit", Host: "Rak-US-4837"}, want: "SSH Login"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := compactHeadline(tt.view); got != tt.want {
+				t.Fatalf("compactHeadline() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestEmailSubjectKeepsFullHeadlineWhenCardCompactsIt(t *testing.T) {
+	e := model.Event{EventID: "ssh-2", Source: "vpskit", Severity: model.SeverityCritical, Payload: model.Payload{Title: "SSH Login (Rak-US-4837)", Host: "Rak-US-4837", Body: "Login accepted"}}
+	subject, _, body := RenderEmailWithOptions(e, Options{Locale: "en", Style: "open", Logo: "off"})
+	if subject != "[CRITICAL] SSH Login (Rak-US-4837)" {
+		t.Fatalf("subject=%q", subject)
+	}
+	if !strings.Contains(body, ">SSH Login </h1>") || strings.Contains(body, ">SSH Login (Rak-US-4837) </h1>") {
+		t.Fatalf("card headline was not compacted: %q", body)
+	}
+	_, _, card := RenderEmailWithOptions(e, Options{Locale: "en", Style: "card", Logo: "off"})
+	if !strings.Contains(card, ">SSH Login </h1>") || strings.Contains(card, ">SSH Login (Rak-US-4837) </h1>") {
+		t.Fatalf("card-style headline was not compacted: %q", card)
+	}
+}
+
+func TestEmailOpenStripUsesSoftValueColor(t *testing.T) {
+	e := model.Event{EventID: "strip-1", ReceivedAt: time.Date(2026, 12, 24, 0, 11, 19, 0, time.UTC), Payload: model.Payload{Title: "Probe failed", Body: "Probe failed\nRegion: ap-east-1"}}
+	_, _, body := RenderEmailWithOptions(e, Options{Locale: "en", Style: "open", Logo: "off"})
+	if !strings.Contains(body, `color:#94A3B8;">Region:`) || !strings.Contains(body, `class="ar-strip-val" style="color:#64748B;font-family:`) || !strings.Contains(body, `font-weight:500;white-space:nowrap;`) {
+		t.Fatalf("soft strip colors missing: %q", body)
+	}
+	if !strings.Contains(body, `.ar-strip{background:`+GetTheme("apple").DarkFooter+`!important;color:#64748B!important}.ar-strip-val{color:#94A3B8!important}`) {
+		t.Fatalf("dark strip colors missing: %q", body)
+	}
+}
+
 func TestResolvedTelegramUsesCleanHeadline(t *testing.T) {
 	e := testEvent()
 	e.Payload.Title = "Recovered disk"

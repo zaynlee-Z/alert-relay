@@ -234,6 +234,69 @@ func cleanTitle(title string, sev model.Severity) string {
 	return prefix + cleanHeadline(title)
 }
 
+func compactHeadline(v ViewModel) string {
+	original := v.Headline
+	headline := strings.TrimSpace(original)
+	strip := func(value, suffix string) (string, bool) {
+		if suffix == "" || len(value) < len(suffix) || !strings.EqualFold(value[len(value)-len(suffix):], suffix) {
+			return value, false
+		}
+		return strings.TrimSpace(value[:len(value)-len(suffix)]), true
+	}
+	stripTrailing := func(value, token string) (string, bool) {
+		if token == "" {
+			return value, false
+		}
+		for _, suffix := range []string{
+			" (" + token + ")",
+			"(" + token + ")",
+			"（" + token + "）",
+			": " + token,
+			":" + token,
+			"： " + token,
+			"：" + token,
+			" - " + token,
+			" " + token,
+		} {
+			if stripped, ok := strip(value, suffix); ok {
+				return stripped, true
+			}
+		}
+		return value, false
+	}
+	if v.Source != "" {
+		for _, prefix := range []string{v.Source + " ", v.Source + ": ", v.Source + "："} {
+			if len(headline) >= len(prefix) && strings.EqualFold(headline[:len(prefix)], prefix) {
+				headline = strings.TrimSpace(headline[len(prefix):])
+				break
+			}
+		}
+	}
+	for {
+		stripped := false
+		for _, token := range []string{v.Host, v.Source} {
+			var changed bool
+			headline, changed = stripTrailing(headline, token)
+			if changed {
+				stripped = true
+				break
+			}
+		}
+		if !stripped {
+			break
+		}
+	}
+	if strings.HasPrefix(headline, "[") && strings.HasSuffix(headline, "]") {
+		headline = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(headline, "["), "]"))
+		headline = strings.ReplaceAll(headline, "/", " ")
+		headline = strings.Join(strings.Fields(headline), " ")
+	}
+	if headline == "" {
+		return original
+	}
+	return headline
+}
+
 func RenderEmailWithOptions(e model.Event, opts Options) (subject, plain, body string) {
 	v := BuildViewModel(e, opts)
 	subject = statusPrefix(v) + v.Headline
@@ -400,7 +463,7 @@ func RenderEmailWithOptions(e model.Event, opts Options) (subject, plain, body s
 		body = renderEmailOpen(v, opts, pre, status, logo, repeat, otp, primaryHTML, items, pills)
 		return subject, p.String(), body
 	}
-	body = fmt.Sprintf(`<!doctype html><html><head><meta name="color-scheme" content="light dark"><style>@media (prefers-color-scheme:dark){.ar-canvas{background:%s!important}.ar-card{background:%s!important;border-color:%s!important}.ar-inner{background:%s!important;border-color:%s!important}.ar-footer{background:%s!important;border-color:%s!important;color:%s!important}.ar-title,.ar-body{color:#F8FAFC!important}.ar-sub{color:#94A3B8!important}.ar-chip,.ar-subchip{background:#1E2738!important;color:#E2E8F0!important}.ar-btn-primary{background:%s!important;color:%s!important}.ar-btn-sec{background:%s!important;border-color:%s!important;color:%s!important}.ar-otp{background:#18202E!important}.ar-item{background:#18202E!important}.ar-repeat{background:#1E2738!important;color:#CBD5E1!important;border-color:#475569!important}.ar-badge{background:%s!important;border-color:%s!important;color:%s!important}}</style></head><body class="ar-canvas" style="margin:0;padding:24px 12px;background:%s;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Arial,sans-serif;color:#111827;"><div style="display:none!important;max-height:0;overflow:hidden;opacity:0;">%s</div><table role="presentation" width="100%%" cellspacing="0" cellpadding="0"><tr><td align="center"><table class="ar-card" role="presentation" width="100%%" cellspacing="0" cellpadding="0" style="max-width:540px;background:%s;border:1px solid %s;border-radius:%s;overflow:hidden;"><tr><td style="height:4px;background:%s;"></td></tr><tr><td style="padding:10px 18px 0;text-align:right;"><span class="ar-badge" style="font-size:11px;padding:2px 8px;border-radius:10px;background:%s;border:1px solid %s;color:%s;"><span style="display:inline-block;width:5px;height:5px;border-radius:50%%;background:%s;margin-right:4px;"></span>%s</span></td></tr><tr><td style="padding:8px 20px 12px;text-align:center;">%s<h1 class="ar-title" style="font-size:%s;font-weight:700;margin:8px 0 0;color:#111827;">%s %s</h1></td></tr><tr><td style="padding:0 14px 14px;"><table class="ar-inner" role="presentation" width="100%%" cellspacing="0" cellpadding="0" style="background:%s;border:1px solid %s;border-radius:%s;overflow:hidden;"><tr><td class="ar-body" style="padding:22px 22px 20px;text-align:%s;font-size:15.5px;font-weight:600;color:#111827;">%s%s%s%s%s</td></tr><tr><td class="ar-footer" style="padding:10px 14px;text-align:center;border-top:1px solid %s;background:%s;color:%s;font-size:11.5px;">%s<div>%s</div></td></tr></table></td></tr></table></td></tr></table></body></html>`, t.DarkCanvas, t.DarkCard, t.DarkCardBorder, t.DarkInner, t.DarkInnerBorder, t.DarkFooter, t.DarkFooterBorder, t.DarkFooterText, t.DarkPrimary, t.DarkPrimaryInk, t.DarkSecondary, t.DarkSecondaryBorder, t.DarkSecondaryInk, ks.DarkBg, ks.DarkBorder, ks.DarkInk, t.Canvas, pre, t.Card, t.CardBorder, t.RadiusCard, ks.Bar, ks.Bg, ks.Border, ks.Ink, ks.Bar, status, logo, map[bool]string{true: "20px", false: "21px"}[opts.Locale == "en"], esc(v.Headline), repeat, t.Inner, t.InnerBorder, t.RadiusInner, align, otp, primaryHTML, items, subHTML, buttonWrap, t.FooterBorder, t.Footer, t.FooterText, esc(strings.Join(htmlMeta, " · ")), pills)
+	body = fmt.Sprintf(`<!doctype html><html><head><meta name="color-scheme" content="light dark"><style>@media (prefers-color-scheme:dark){.ar-canvas{background:%s!important}.ar-card{background:%s!important;border-color:%s!important}.ar-inner{background:%s!important;border-color:%s!important}.ar-footer{background:%s!important;border-color:%s!important;color:%s!important}.ar-title,.ar-body{color:#F8FAFC!important}.ar-sub{color:#94A3B8!important}.ar-chip,.ar-subchip{background:#1E2738!important;color:#E2E8F0!important}.ar-btn-primary{background:%s!important;color:%s!important}.ar-btn-sec{background:%s!important;border-color:%s!important;color:%s!important}.ar-otp{background:#18202E!important}.ar-item{background:#18202E!important}.ar-repeat{background:#1E2738!important;color:#CBD5E1!important;border-color:#475569!important}.ar-badge{background:%s!important;border-color:%s!important;color:%s!important}}</style></head><body class="ar-canvas" style="margin:0;padding:24px 12px;background:%s;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Arial,sans-serif;color:#111827;"><div style="display:none!important;max-height:0;overflow:hidden;opacity:0;">%s</div><table role="presentation" width="100%%" cellspacing="0" cellpadding="0"><tr><td align="center"><table class="ar-card" role="presentation" width="100%%" cellspacing="0" cellpadding="0" style="max-width:540px;background:%s;border:1px solid %s;border-radius:%s;overflow:hidden;"><tr><td style="height:4px;background:%s;"></td></tr><tr><td style="padding:10px 18px 0;text-align:right;"><span class="ar-badge" style="font-size:11px;padding:2px 8px;border-radius:10px;background:%s;border:1px solid %s;color:%s;"><span style="display:inline-block;width:5px;height:5px;border-radius:50%%;background:%s;margin-right:4px;"></span>%s</span></td></tr><tr><td style="padding:8px 20px 12px;text-align:center;">%s<h1 class="ar-title" style="font-size:%s;font-weight:700;margin:8px 0 0;color:#111827;">%s %s</h1></td></tr><tr><td style="padding:0 14px 14px;"><table class="ar-inner" role="presentation" width="100%%" cellspacing="0" cellpadding="0" style="background:%s;border:1px solid %s;border-radius:%s;overflow:hidden;"><tr><td class="ar-body" style="padding:22px 22px 20px;text-align:%s;font-size:15.5px;font-weight:600;color:#111827;">%s%s%s%s%s</td></tr><tr><td class="ar-footer" style="padding:10px 14px;text-align:center;border-top:1px solid %s;background:%s;color:%s;font-size:11.5px;">%s<div>%s</div></td></tr></table></td></tr></table></td></tr></table></body></html>`, t.DarkCanvas, t.DarkCard, t.DarkCardBorder, t.DarkInner, t.DarkInnerBorder, t.DarkFooter, t.DarkFooterBorder, t.DarkFooterText, t.DarkPrimary, t.DarkPrimaryInk, t.DarkSecondary, t.DarkSecondaryBorder, t.DarkSecondaryInk, ks.DarkBg, ks.DarkBorder, ks.DarkInk, t.Canvas, pre, t.Card, t.CardBorder, t.RadiusCard, ks.Bar, ks.Bg, ks.Border, ks.Ink, ks.Bar, status, logo, map[bool]string{true: "20px", false: "21px"}[opts.Locale == "en"], esc(compactHeadline(v)), repeat, t.Inner, t.InnerBorder, t.RadiusInner, align, otp, primaryHTML, items, subHTML, buttonWrap, t.FooterBorder, t.Footer, t.FooterText, esc(strings.Join(htmlMeta, " · ")), pills)
 	return subject, p.String(), body
 }
 
@@ -435,7 +498,7 @@ func renderEmailOpen(v ViewModel, opts Options, pre, status, logo, repeat, otp, 
 			}
 			cells := ""
 			for _, f := range row {
-				cells += fmt.Sprintf(`<td style="white-space:nowrap;text-align:center;padding:2px 8px;font-size:12.5px;line-height:1.6;color:#64748B;">%s: <strong class="ar-strip-val" style="color:#0F172A;font-family:'SFMono-Regular',Menlo,monospace;font-size:12px;font-weight:600;white-space:nowrap;">%s</strong></td>`, esc(f.Label), esc(f.Value))
+				cells += fmt.Sprintf(`<td style="white-space:nowrap;text-align:center;padding:2px 8px;font-size:12.5px;line-height:1.6;color:#94A3B8;">%s: <strong class="ar-strip-val" style="color:#64748B;font-family:'SFMono-Regular',Menlo,monospace;font-size:12px;font-weight:500;white-space:nowrap;">%s</strong></td>`, esc(f.Label), esc(f.Value))
 			}
 			tables += fmt.Sprintf(`<table role="presentation" width="100%%" cellspacing="0" cellpadding="0" style="margin-top:%dpx;table-layout:auto;"><tr>%s</tr></table>`, marginTop, cells)
 		}
@@ -498,7 +561,7 @@ func renderEmailOpen(v ViewModel, opts Options, pre, status, logo, repeat, otp, 
 	if pills != "" {
 		openPills = `<div style="margin-bottom:7px;">` + pills + `</div>`
 	}
-	return fmt.Sprintf(`<!doctype html><html><head><meta name="color-scheme" content="light dark"><style>@media (prefers-color-scheme:dark){.ar-canvas{background:%s!important}.ar-card{background:%s!important;border-color:%s!important}.ar-footer{background:%s!important;border-color:%s!important;color:%s!important}.ar-title,.ar-body{color:#F8FAFC!important}.ar-sub{color:#94A3B8!important}.ar-chip{background:#1E2738!important;border-color:#334155!important;color:#E2E8F0!important}.ar-pill{background:%s!important;color:%s!important}.ar-btn-primary{background:%s!important;color:%s!important}.ar-btn-sec{background:%s!important;border-color:%s!important;color:%s!important}.ar-otp{background:#18202E!important}.ar-item{background:#18202E!important}.ar-repeat{background:#1E2738!important;color:#CBD5E1!important;border-color:#475569!important}.ar-badge{background:%s!important;border-color:%s!important;color:%s!important}.ar-strip{background:%s!important;color:#94A3B8!important}.ar-strip-val{color:#F1F5F9!important}}</style></head><body class="ar-canvas" style="margin:0;padding:24px 12px;background:%s;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Arial,sans-serif;color:#111827;"><div style="display:none!important;max-height:0;overflow:hidden;opacity:0;">%s</div><table role="presentation" width="100%%" cellspacing="0" cellpadding="0"><tr><td align="center"><table class="ar-card" role="presentation" width="100%%" cellspacing="0" cellpadding="0" style="max-width:540px;background:%s;border:1px solid %s;border-radius:14px;overflow:hidden;"><tr><td style="height:4px;background:%s;"></td></tr><tr><td style="padding:10px 18px 0;text-align:right;"><span class="ar-badge" style="font-size:11px;padding:2px 8px;border-radius:10px;background:%s;border:1px solid %s;color:%s;"><span style="display:inline-block;width:5px;height:5px;border-radius:50%%;background:%s;margin-right:4px;"></span>%s</span></td></tr><tr><td class="ar-main" style="padding:8px 28px 24px;text-align:center;">%s<h1 class="ar-title" style="font-size:%s;font-weight:700;line-height:1.35;margin:8px 0 0;color:#111827;">%s %s</h1>%s%s%s%s%s</td></tr><tr><td class="ar-footer" style="background:#FAFAFA;border-top:1px solid #F1F5F9;padding:13px 26px 14px;text-align:left;color:#64748B;font-size:11.5px;">%s%s</td></tr></table></td></tr></table></body></html>`, t.DarkCanvas, t.DarkCard, t.DarkCardBorder, "#10151F", "#1E2738", t.DarkFooterText, t.DarkFooterPill, t.DarkFooterPillInk, t.DarkPrimary, t.DarkPrimaryInk, t.DarkSecondary, t.DarkSecondaryBorder, t.DarkSecondaryInk, ks.DarkBg, ks.DarkBorder, ks.DarkInk, t.DarkFooter, t.Canvas, pre, t.Card, t.CardBorder, ks.Bar, ks.Bg, ks.Border, ks.Ink, ks.Bar, status, logo, map[bool]string{true: "20px", false: "21px"}[opts.Locale == "en"], esc(v.Headline), repeat, openOTP, func() string {
+	return fmt.Sprintf(`<!doctype html><html><head><meta name="color-scheme" content="light dark"><style>@media (prefers-color-scheme:dark){.ar-canvas{background:%s!important}.ar-card{background:%s!important;border-color:%s!important}.ar-footer{background:%s!important;border-color:%s!important;color:%s!important}.ar-title,.ar-body{color:#F8FAFC!important}.ar-sub{color:#94A3B8!important}.ar-chip{background:#1E2738!important;border-color:#334155!important;color:#E2E8F0!important}.ar-pill{background:%s!important;color:%s!important}.ar-btn-primary{background:%s!important;color:%s!important}.ar-btn-sec{background:%s!important;border-color:%s!important;color:%s!important}.ar-otp{background:#18202E!important}.ar-item{background:#18202E!important}.ar-repeat{background:#1E2738!important;color:#CBD5E1!important;border-color:#475569!important}.ar-badge{background:%s!important;border-color:%s!important;color:%s!important}.ar-strip{background:%s!important;color:#64748B!important}.ar-strip-val{color:#94A3B8!important}}</style></head><body class="ar-canvas" style="margin:0;padding:24px 12px;background:%s;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Arial,sans-serif;color:#111827;"><div style="display:none!important;max-height:0;overflow:hidden;opacity:0;">%s</div><table role="presentation" width="100%%" cellspacing="0" cellpadding="0"><tr><td align="center"><table class="ar-card" role="presentation" width="100%%" cellspacing="0" cellpadding="0" style="max-width:540px;background:%s;border:1px solid %s;border-radius:14px;overflow:hidden;"><tr><td style="height:4px;background:%s;"></td></tr><tr><td style="padding:10px 18px 0;text-align:right;"><span class="ar-badge" style="font-size:11px;padding:2px 8px;border-radius:10px;background:%s;border:1px solid %s;color:%s;"><span style="display:inline-block;width:5px;height:5px;border-radius:50%%;background:%s;margin-right:4px;"></span>%s</span></td></tr><tr><td class="ar-main" style="padding:8px 28px 24px;text-align:center;">%s<h1 class="ar-title" style="font-size:%s;font-weight:700;line-height:1.35;margin:8px 0 0;color:#111827;">%s %s</h1>%s%s%s%s%s</td></tr><tr><td class="ar-footer" style="background:#FAFAFA;border-top:1px solid #F1F5F9;padding:13px 26px 14px;text-align:left;color:#64748B;font-size:11.5px;">%s%s</td></tr></table></td></tr></table></body></html>`, t.DarkCanvas, t.DarkCard, t.DarkCardBorder, "#10151F", "#1E2738", t.DarkFooterText, t.DarkFooterPill, t.DarkFooterPillInk, t.DarkPrimary, t.DarkPrimaryInk, t.DarkSecondary, t.DarkSecondaryBorder, t.DarkSecondaryInk, ks.DarkBg, ks.DarkBorder, ks.DarkInk, t.DarkFooter, t.Canvas, pre, t.Card, t.CardBorder, ks.Bar, ks.Bg, ks.Border, ks.Ink, ks.Bar, status, logo, map[bool]string{true: "20px", false: "21px"}[opts.Locale == "en"], esc(compactHeadline(v)), repeat, openOTP, func() string {
 		if strings.TrimSpace(primaryHTML) == "" {
 			return ""
 		}
